@@ -11,6 +11,7 @@
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/draw_entries.h"
 #include "larp/gpu/draw_ready.h"
+#include "larp/gpu/host_list.h"
 
 namespace larp::gpu::draw {
 
@@ -27,6 +28,7 @@ void add(u32 counter, u64 by) {
 // read_entry's asks.
 struct ReadReal {
   const std::array<u64, 4>* pre_record = nullptr;
+  mutable u64 last_tex_bloom = 0;
   std::optional<descriptor::Record> staged_record(u64 handle) const {
     if (pre_record) return descriptor::staged_record_from(descriptor::record_words(*pre_record));
     return descriptor::staged_record(handle);
@@ -38,7 +40,9 @@ struct ReadReal {
     return descriptor::stage::find(r, *live);
   }
   std::optional<Steady> readable_taken(const HostList* list, ViewKind kind, const descriptor::stage::Taken& t) const {
-    return draw::readable(list, kind, t.view(), &t);
+    auto s = draw::readable(list, kind, t.view(), &t);
+    if (s && s->kind == Steady::Kind::Texture) last_tex_bloom = s->tex_bloom;
+    return s;
   }
   std::optional<View> view(u64 handle) const {
     if (pre_record) return descriptor::view_from(descriptor::record_words(*pre_record));
@@ -46,7 +50,9 @@ struct ReadReal {
   }
   bool is_constant(const View& v) const { return std::holds_alternative<descriptor::Constant>(v); }
   std::optional<Steady> readable(const HostList* list, ViewKind kind, const View& v) const {
-    return draw::readable(list, kind, v, nullptr);
+    auto s = draw::readable(list, kind, v, nullptr);
+    if (s && s->kind == Steady::Kind::Texture) last_tex_bloom = s->tex_bloom;
+    return s;
   }
 };
 
@@ -110,17 +116,53 @@ struct StandReal {
     }
     return list_entry(title, handle, kind, read, kept);
   }
+  u64 texture_writes_now() const noexcept { return list != nullptr ? list->texture_writes() : 0; }
+  u64 texture_writes_bloom(u64 from, u64 to) const noexcept {
+    return list != nullptr ? list->texture_writes_bloom(from, to) : ~u64{0};
+  }
   std::optional<Lasts> read_entry(std::optional<u32> title, u32 word, u64 handle, ViewKind kind) const {
     return draw::read_entry(*state, list, title, word, handle, kind);
   }
-  std::optional<Lasts> read_entry_with_record(std::optional<u32> title, u32 word, u64 handle, ViewKind kind,
-                                              const std::array<u64, 4>& saved) const {
+  std::optional<Lasts> read_entry_with_taken(std::optional<u32> title, u32 word, u64 handle, ViewKind kind,
+                                             const descriptor::stage::Taken& taken, u64& out_bloom) const {
+    if (g_lists.list_entry != &draw::list_entry) return read_entry(title, word, handle, kind);
+    if (!title) return Lasts::List;
+    if (taken.index() == word) {
+      if (const std::optional<usize> n = descriptor::stage::numbered(word)) {
+        const bool is_tex = descriptor::host::is_texture_view(taken.view());
+        if (state->seen.named.test(*n)) {
+          if (const std::optional<Lasts> lasts = state->seen.ready(list, *n, kind, is_tex)) {
+            if (*lasts == Lasts::Textures) out_bloom = state->seen.texture_bloom(*n);
+            return lasts;
+          }
+        }
+        const std::optional<Steady> steady = draw::readable(list, kind, taken.view(), &taken);
+        if (steady && state->seen.named.test(*n)) {
+          state->seen.made_ready(list, *n, *steady);
+          if (steady->kind == Steady::Kind::Texture) out_bloom = steady->tex_bloom;
+          return steady->lasts();
+        }
+        return std::nullopt;
+      }
+    }
+    return read_entry(title, word, handle, kind);
+  }
+  std::optional<Lasts> read_entry_with_record_bloom(std::optional<u32> title, u32 word, u64 handle, ViewKind kind,
+                                                    const std::array<u64, 4>& saved, u64& out_bloom) const {
     // A custom resolver may have produced its word from a different record.
     if (g_lists.list_entry != &draw::list_entry) return read_entry(title, word, handle, kind);
     ReadReal a;
     a.pre_record = &saved;
     a.live = &state->live;
-    return read_entry_by(a, state->seen, list, title, word, handle, kind);
+    const auto lasts = read_entry_by(a, state->seen, list, title, word, handle, kind);
+    if (lasts && *lasts == Lasts::Textures) {
+      if (a.last_tex_bloom != 0) {
+        out_bloom = a.last_tex_bloom;
+      } else if (const std::optional<usize> n = descriptor::stage::numbered(word)) {
+        out_bloom = state->seen.texture_bloom(*n);
+      }
+    }
+    return lasts;
   }
   std::optional<std::pair<usize, u64>> put(std::span<const u32> words) const {
     return draw::put(*state, list, heap_key, *host, words);

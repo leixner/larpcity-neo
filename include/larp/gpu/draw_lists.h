@@ -288,8 +288,20 @@ template <class A>
       built.words.assign(std::max<u32>(count, 1), s.title_null);
       built.at.assign(built.words.size(), 0);
       built.records.assign(built.entries.size(), std::nullopt);
+      built.taken.assign(built.entries.size(), std::nullopt);
+      built.tex_bloom = 0;
+    } else if (built.taken.size() != built.entries.size()) {
+      built.taken.assign(built.entries.size(), std::nullopt);
     }
-    const bool emptied = built.counts.buffers != now.buffers || built.counts.textures != now.textures;
+    const bool buf_emptied = built.counts.buffers != now.buffers;
+    bool tex_emptied = built.counts.textures != now.textures;
+    if (tex_emptied) {
+      if constexpr (requires { a.texture_writes_now(); a.texture_writes_bloom(u64{}, u64{}); }) {
+        if ((a.texture_writes_bloom(built.tex_writes, a.texture_writes_now()) & built.tex_bloom) == 0) {
+          tex_emptied = false;
+        }
+      }
+    }
     const bool opened = built.counts.objects != now.objects;
     bool changed = !from_before;
     u64 carried = 0;
@@ -314,7 +326,11 @@ template <class A>
                              (own == Own::Place && (was_bytes || (built.words[k] & larp::shader::emit::shader::kConstantsInHeap) != 0));
         if (carries) {
           const Lasts l = lasts_of(old);
-          built.entries[i] = (l == Lasts::Counts && emptied) || (l == Lasts::Opening && opened) ? old | kOwed : old;
+          built.entries[i] =
+              (l == Lasts::Counts && buf_emptied) || (l == Lasts::Textures && tex_emptied) ||
+                      (l == Lasts::Opening && opened)
+                  ? old | kOwed
+                  : old;
           if (was_bytes) built.bytes.push_back(slot);
           ++carried;
           continue;
@@ -345,6 +361,10 @@ template <class A>
       built.words[k] = entry.word;
       built.at[k] = static_cast<u16>(i + 1);
       built.records[i] = record;
+      built.taken[i] = entry.taken;
+      if (entry.lasts == Lasts::Textures && !entry.owed) {
+        built.tex_bloom |= (entry.tex_bloom != 0 ? entry.tex_bloom : ~u64{0});
+      }
       built.entries[i] = walked(e, entry);
     }
     built.owe();
@@ -360,6 +380,7 @@ template <class A>
     built.heap = s.heap_key;
     built.writes = writes;
     built.counts = now;
+    if constexpr (requires { a.texture_writes_now(); }) built.tex_writes = a.texture_writes_now();
     built.count = count;
     built.layout = layout;
     built.made = true;
@@ -374,6 +395,8 @@ template <class A>
   if (built.counts.moved != now.moved) {
     a.add(filled::kRetaken, 1);
     bool changed = false;
+    built.taken.assign(built.entries.size(), std::nullopt);
+    built.tex_bloom = 0;
     for (usize i = 0; i < built.entries.size(); ++i) {
       const u32 e = built.entries[i];
       const u32 k = e & kTableIndex;
@@ -392,6 +415,10 @@ template <class A>
       else if (!kept || kept->first != Own::Place || entry->own != Own::Place) built.constants.erase(k);
       changed |= entry->word != word;
       built.words[k] = entry->word;
+      built.taken[i] = entry->taken;
+      if (entry->lasts == Lasts::Textures && !entry->owed) {
+        built.tex_bloom |= (entry->tex_bloom != 0 ? entry->tex_bloom : ~u64{0});
+      }
       built.entries[i] = walked(e, *entry);
     }
     built.owe();
@@ -405,19 +432,33 @@ template <class A>
       built.offset = placed->second;
     }
     built.counts = now;
+    if constexpr (requires { a.texture_writes_now(); }) built.tex_writes = a.texture_writes_now();
     return true;
   }
   if (built.counts != now) {
-    const bool emptied = built.counts.buffers != now.buffers || built.counts.textures != now.textures;
-    const bool opened = built.counts.objects != now.objects;
-    if (emptied) a.add(filled::kEmptied, 1);
-    if (opened) a.add(filled::kOpened, 1);
-    for (u32& e : built.entries) {
-      const Lasts l = lasts_of(e);
-      if ((l == Lasts::Counts && emptied) || (l == Lasts::Opening && opened)) e |= kOwed;
+    const bool buf_emptied = built.counts.buffers != now.buffers;
+    bool tex_emptied = built.counts.textures != now.textures;
+    if (tex_emptied) {
+      if constexpr (requires { a.texture_writes_now(); a.texture_writes_bloom(u64{}, u64{}); }) {
+        if ((a.texture_writes_bloom(built.tex_writes, a.texture_writes_now()) & built.tex_bloom) == 0) {
+          tex_emptied = false;
+        }
+      }
     }
-    built.owe();
+    const bool opened = built.counts.objects != now.objects;
+    if (buf_emptied || tex_emptied) a.add(filled::kEmptied, 1);
+    if (opened) a.add(filled::kOpened, 1);
+    if (buf_emptied || tex_emptied || opened) {
+      for (u32& e : built.entries) {
+        const Lasts l = lasts_of(e);
+        if ((l == Lasts::Counts && buf_emptied) || (l == Lasts::Textures && tex_emptied) ||
+            (l == Lasts::Opening && opened))
+          e |= kOwed;
+      }
+      built.owe();
+    }
     built.counts = now;
+    if constexpr (requires { a.texture_writes_now(); }) built.tex_writes = a.texture_writes_now();
   }
   if (built.owed == 0) {
     built.found.clear();
@@ -432,9 +473,23 @@ template <class A>
     const usize i = static_cast<usize>(built.at[k]) - 1;
     const u32 e = built.entries[i];
     ++worked;
+    u64 entry_bloom = 0;
     const auto lasts = [&]() -> std::optional<Lasts> {
-      if constexpr (requires { a.read_entry_with_record(title(k), built.words[k], handle(k), entry_kind(e),
-                                                        *built.records[i]); }) {
+      if constexpr (requires { a.read_entry_with_taken(title(k), built.words[k], handle(k), entry_kind(e),
+                                                       *built.taken[i], entry_bloom); }) {
+        if (i < built.taken.size() && built.taken[i]) {
+          return a.read_entry_with_taken(title(k), built.words[k], handle(k), entry_kind(e), *built.taken[i],
+                                         entry_bloom);
+        }
+      }
+      if constexpr (requires { a.read_entry_with_record_bloom(title(k), built.words[k], handle(k), entry_kind(e),
+                                                              *built.records[i], entry_bloom); }) {
+        if (i < built.records.size() && built.records[i]) {
+          return a.read_entry_with_record_bloom(title(k), built.words[k], handle(k), entry_kind(e), *built.records[i],
+                                                entry_bloom);
+        }
+      } else if constexpr (requires { a.read_entry_with_record(title(k), built.words[k], handle(k), entry_kind(e),
+                                                               *built.records[i]); }) {
         if (i < built.records.size() && built.records[i]) {
           return a.read_entry_with_record(title(k), built.words[k], handle(k), entry_kind(e), *built.records[i]);
         }
@@ -442,6 +497,9 @@ template <class A>
       return a.read_entry(title(k), built.words[k], handle(k), entry_kind(e));
     }();
     if (lasts) {
+      if (*lasts == Lasts::Textures) {
+        built.tex_bloom |= (entry_bloom != 0 ? entry_bloom : ~u64{0});
+      }
       built.entries[i] = (e & ~(kOwed | u32{3} << kLastsShift)) | static_cast<u32>(*lasts) << kLastsShift;
       built.owed -= 1;
       built.owing[k / 64] &= ~(u64{1} << (k % 64));

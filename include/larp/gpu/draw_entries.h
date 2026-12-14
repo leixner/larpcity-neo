@@ -139,7 +139,13 @@ template <class A, class S>
     if (const auto q = a.quick(*record)) {
       if (const std::optional<usize> n = a.numbered(q->index); n && seen.named.test(*n)) {
         const std::optional<Lasts> ready = seen.ready(list, *n, kind, q->texture);
-        if (ready || !read) return Entry{q->index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
+        if (ready || !read) {
+          Entry out{q->index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
+          if constexpr (requires { seen.texture_bloom(*n); }) {
+            if (ready && *ready == Lasts::Textures) out.tex_bloom = seen.texture_bloom(*n);
+          }
+          return out;
+        }
       }
     }
   }
@@ -165,7 +171,14 @@ template <class A, class S>
         }
         std::optional<Lasts> ready;
         if (n) ready = seen.ready(list, *n, kind, texture);
-        return Entry{index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
+        Entry out{index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
+        if constexpr (requires { seen.texture_bloom(*n); }) {
+          if (n && ready && *ready == Lasts::Textures) out.tex_bloom = seen.texture_bloom(*n);
+        }
+        if constexpr (std::is_same_v<std::decay_t<decltype(taken)>, descriptor::stage::Taken>) {
+          out.taken = taken;
+        }
+        return out;
       }
       case Kind::Direct:
       case Kind::Other: view = std::move(got.view); break;
@@ -178,7 +191,9 @@ template <class A, class S>
           a.make_null_for(*index, refused);
         }
         const std::optional<Steady> steady = after(refused);
-        return Entry{*index, !steady.has_value(), lasts_of(steady), Own::Refused};
+        Entry out{*index, !steady.has_value(), lasts_of(steady), Own::Refused};
+        if (steady && steady->kind == Steady::Kind::Texture) out.tex_bloom = steady->tex_bloom;
+        return out;
       }
       case Kind::Gone: break;
     }
@@ -224,7 +239,9 @@ template <class A, class S>
       a.make_held(*index, *view);
     }
     const std::optional<Steady> steady = after(*view);
-    return Entry{*index, !steady.has_value(), lasts_of(steady), Own::View};
+    Entry out{*index, !steady.has_value(), lasts_of(steady), Own::View};
+    if (steady && steady->kind == Steady::Kind::Texture) out.tex_bloom = steady->tex_bloom;
+    return out;
   }
   a.no_view();
   return null_entry();

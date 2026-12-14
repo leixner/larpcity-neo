@@ -150,6 +150,8 @@ struct HostList {
   bool uses(object::This resource, const std::shared_ptr<resource::HostTexture>& copy, u32 wanted) const;
   // How often a texture the list names went from another use to one that writes it.
   [[nodiscard]] u64 texture_writes() const noexcept;
+  // Conservative 64-bit bloom mask of textures written in [from, to). Returns ~u64{0} if > 64 writes.
+  [[nodiscard]] u64 texture_writes_bloom(u64 from, u64 to) const noexcept;
   // (id, how often the last use of a texture it names changed).
   [[nodiscard]] std::pair<u64, u64> uses_key() const noexcept;
   // A barrier of the title's leaves the subresources `sub` of `copy` in host layout `layout` (`written`: the title
@@ -381,6 +383,8 @@ struct HostList {
   mutable OwnerMutex deferred_mu;
   // Copies the list holds, each at the place its address falls on, 0 for none (written under deferred_mu).
   mutable std::array<std::atomic<usize>, kHeldLately> held_lately{};
+  // Ring of 1-bit bloom masks for the last 64 written textures (indexed by texture_writes_ & 63).
+  mutable std::array<std::atomic<u64>, 64> texture_write_ring_{};
   // What the list does on the CPU when it is submitted (behind deferred_mu; host_defer.h).
   mutable host::Deferred deferred;
   // Upload memory for data the list's draws make, reused after a reset.
@@ -573,6 +577,16 @@ void set_host_list_calls(const HostListCalls& calls) noexcept;
 
 // host.rs's fresh_id: a number no earlier call gave, never 0 (a host list's id at each reset).
 [[nodiscard]] u64 fresh_id() noexcept;
+
+// 1-bit bloom mask for a HostTexture* pointer (0 = unknown/conservative).
+[[nodiscard]] inline u64 texture_bloom_bit(const void* p) noexcept {
+  if (p == nullptr) return 0;
+  u64 h = static_cast<u64>(reinterpret_cast<uptr>(p)) >> 4;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return u64{1} << (h & 63);
+}
 
 // Sets list.rs's, barriers.rs's, hudless.rs's and draw.rs's HostList entries from HostList (host_list_hooks.cpp),
 // each table read first and its other entries kept.

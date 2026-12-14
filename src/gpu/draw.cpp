@@ -5,6 +5,7 @@
 #include "larp/gpu/tablefill.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -58,6 +59,8 @@ void Built::reuse() {
   made = false;
   prior = false;
   owed = 0;
+  tex_bloom = 0;
+  tex_writes = 0;
   reuse_built_vec(entries);
   reuse_built_vec(owing);
   reuse_built_vec(at);
@@ -67,6 +70,7 @@ void Built::reuse() {
   reuse_built_vec(before);
   reuse_built_vec(before_bytes);
   reuse_built_vec(found);
+  reuse_built_vec(taken);
 }
 
 void SlotTable::forget() {
@@ -102,6 +106,7 @@ void Seen::empty_list_bits() {
   owned_read.clear();
   owned_write.clear();
   object_read.clear();
+  texture_bit.clear();
   buffers_emptied += 1;
   textures_emptied += 1;
   objects_emptied += 1;
@@ -125,7 +130,7 @@ std::optional<Lasts> Seen::ready(const HostList* host, usize n, ViewKind kind, b
   if (is_texture) {
     if (kind != ViewKind::Srv) return std::nullopt;
     textures_now(host);
-    return texture.test(n) ? std::optional{Lasts::Counts} : std::nullopt;
+    return texture.test(n) ? std::optional{Lasts::Textures} : std::nullopt;
   }
   if (kind == ViewKind::Uav) {
     if (owned_write.test(n)) return Lasts::List;
@@ -159,6 +164,8 @@ void Seen::made_ready(const HostList* host, usize n, Steady steady) {
     case Steady::Kind::Texture:
       textures_now(host);
       texture.set(n);
+      if (n >= texture_bit.size()) texture_bit.resize(n + 1, 0xFF);
+      texture_bit[n] = steady.tex_bloom != 0 ? static_cast<u8>(std::countr_zero(steady.tex_bloom)) : u8{0xFF};
       break;
   }
 }
@@ -178,6 +185,7 @@ void Seen::textures_now(const HostList* host) {
   if (writes != textures) {
     textures = writes;
     texture.clear();
+    texture_bit.clear();
     textures_emptied += 1;
   }
 }

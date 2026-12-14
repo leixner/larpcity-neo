@@ -43,6 +43,7 @@
 
 #include "larp/core/base.h"
 #include "larp/core/containers/flat_map.h"
+#include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/list.h"
@@ -456,6 +457,13 @@ struct Built {
   std::vector<u32> before;
   std::vector<TableSlot> before_bytes;
   std::vector<u64> found;
+  // Selective texture invalidation: OR of 1-bit bloom masks of Lasts::Textures
+  // entries in this Built, and the HostList::texture_writes() at last sync.
+  u64 tex_bloom = 0;
+  u64 tex_writes = 0;
+  // Cached staged Taken pointers per entry (valid while built.live == s.live &&
+  // built.counts.moved == now.moved), so read_entry skips stage::find.
+  std::vector<std::optional<descriptor::stage::Taken>> taken;
 
   // Empties the built list and drops oversized per-vector capacities.
   void reuse();
@@ -496,12 +504,15 @@ inline constexpr u32 kOwed = u32{1} << 29;
 inline constexpr u32 kLastsShift = 27;
 
 // How long the work of making an entry's memory readable stands in its list.
-enum class Lasts : u32 { Counts = 0, Opening = 1, List = 2 };
+// Counts (0) = until buffer refreshes empty, Opening (1) = until a buffer object
+// write lock opens, List (2) = whole list, Textures (3) = until a texture write.
+enum class Lasts : u32 { Counts = 0, Opening = 1, List = 2, Textures = 3 };
 
 [[nodiscard]] constexpr Lasts lasts_of(u32 entry) noexcept {
   switch ((entry >> kLastsShift) & 3) {
     case 1: return Lasts::Opening;
     case 2: return Lasts::List;
+    case 3: return Lasts::Textures;
     default: return Lasts::Counts;
   }
 }
@@ -522,6 +533,8 @@ struct Entry {
   Lasts lasts = Lasts::Counts;
   Own own = Own::None;
   TableConstants constants{};
+  u64 tex_bloom = 0;
+  std::optional<descriptor::stage::Taken> taken;
 };
 
 // Where a table's list is: in the root slot, or the state's for persistent
@@ -563,10 +576,12 @@ struct Steady {
   enum class Kind : u8 { Read, Any, Held, Object, Texture };
   Kind kind = Kind::Read;
   bool writes = false;  // Held: the fed heap's
+  u64 tex_bloom = 0;    // Texture: 1-bit bloom mask of HostTexture* (0 = unknown)
   [[nodiscard]] Lasts lasts() const noexcept {
     switch (kind) {
       case Kind::Held: return Lasts::List;
       case Kind::Object: return Lasts::Opening;
+      case Kind::Texture: return Lasts::Textures;
       default: return Lasts::Counts;
     }
   }
@@ -590,9 +605,14 @@ struct Seen {
   Bits owned_read;
   Bits owned_write;
   Bits object_read;
+  std::vector<u8> texture_bit;  // 0..63 = 1-bit bloom index of HostTexture*, 0xFF = unknown
   u64 buffers_emptied = 0;
   u64 textures_emptied = 0;
   u64 objects_emptied = 0;
+
+  [[nodiscard]] u64 texture_bloom(usize n) const noexcept {
+    return n < texture_bit.size() && texture_bit[n] < 64 ? (u64{1} << texture_bit[n]) : 0;
+  }
 
   void clear();
   // Every made-readable bit, at another host list or serial.

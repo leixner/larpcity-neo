@@ -224,7 +224,11 @@ template <class A, class Kept, class Copy>
       // list is written: but a view placed by the title, an alias's copy,
       // and a depth texture are asked at every use.
       if (placed == nullptr && !alias && (a.flags(side.copy) & kDepthStencilFlag) == 0) {
-        steady = Steady{Steady::Kind::Texture};
+        u64 bloom = 0;
+        if constexpr (requires { a.texture_bloom(side.copy); }) {
+          bloom = a.texture_bloom(side.copy);
+        }
+        steady = Steady{Steady::Kind::Texture, false, bloom};
       }
     }
   } else if (const auto* u = std::get_if<descriptor::Unordered>(&v); u != nullptr && kind == ViewKind::Uav) {

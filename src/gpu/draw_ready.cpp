@@ -92,6 +92,9 @@ struct Real {
     return descriptor::host::TextureSide::of(view, placed);
   }
   u32 flags(const std::shared_ptr<resource::HostTexture>& copy) const { return copy->flags(); }
+  u64 texture_bloom(const std::shared_ptr<resource::HostTexture>& copy) const noexcept {
+    return host::texture_bloom_bit(copy.get());
+  }
   bool alias(const HostList* list, usize texture, usize source) const {
     const auto hook = draw_hooks().texture_alias;
     return hook != nullptr && hook(list, texture, source);

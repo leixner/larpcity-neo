@@ -210,11 +210,24 @@ bool HostList::uses(object::This resource, const std::shared_ptr<resource::HostT
   if (before == cls) return false;
   uses_changed.fetch_add(1, std::memory_order_relaxed);
   // (A texture the list names first has no draw of the list that made it readable.)
-  if (write && before != 0) texture_writes_.fetch_add(1, std::memory_order_relaxed);
+  if (write && before != 0) {
+    const u64 seq = texture_writes_.fetch_add(1, std::memory_order_relaxed);
+    texture_write_ring_[seq & 63].store(host::texture_bloom_bit(copy.get()), std::memory_order_relaxed);
+  }
   return true;
 }
 
 u64 HostList::texture_writes() const noexcept { return texture_writes_.load(std::memory_order_relaxed); }
+
+u64 HostList::texture_writes_bloom(u64 from, u64 to) const noexcept {
+  if (to <= from) return 0;
+  if (to - from > 64) return ~u64{0};
+  u64 mask = 0;
+  for (u64 i = from; i < to; ++i) {
+    mask |= texture_write_ring_[i & 63].load(std::memory_order_relaxed);
+  }
+  return mask;
+}
 
 std::pair<u64, u64> HostList::uses_key() const noexcept {
   return {id(), uses_changed.load(std::memory_order_relaxed)};
