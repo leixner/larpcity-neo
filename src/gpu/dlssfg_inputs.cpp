@@ -223,12 +223,36 @@ void submitted(std::span<const object::This> lists) {
   s.pending_any.store(!s.pending.empty(), kRelaxed);
 }
 
+std::move_only_function<void()> take_submitted_deferred(std::span<const object::This> lists) {
+  detail::InputState& s = detail::inputs_state();
+  if (!s.pending_any.load(kRelaxed)) return {};
+  std::optional<Inputs> taken;
+  {
+    std::lock_guard held(s.pending_lock);
+    for (object::This list : lists) {
+      if (std::optional<Inputs> inputs = take_pending(s.pending, reinterpret_cast<usize>(list))) {
+        inputs->reset = inputs->reset || (taken && taken->reset);
+        taken = std::move(*inputs);
+      }
+    }
+    s.pending_any.store(!s.pending.empty(), kRelaxed);
+  }
+  if (!taken) return {};
+  return [inputs = std::move(*taken)]() mutable {
+    detail::InputState& st = detail::inputs_state();
+    std::lock_guard held_submitted(st.submitted_lock);
+    inputs.reset = inputs.reset || (st.submitted && st.submitted->reset);
+    st.submitted = std::move(inputs);
+  };
+}
+
 void install_inputs() noexcept {
   list::ListHooks l = list::list_hooks();
   l.dlssfg_discard_recording = [](object::This list) { discard_recording(list); };
   list::set_list_hooks(l);
   queue::QueueHooks q = queue::queue_hooks();
   q.dlssfg_submitted = [](std::span<const object::This> lists) { submitted(lists); };
+  q.dlssfg_take_submitted = [](std::span<const object::This> lists) { return take_submitted_deferred(lists); };
   queue::set_queue_hooks(q);
   hudless::HudlessHooks h = hudless::hudless_hooks();
   h.dlssfg_texture = [](const D3D12_RESOURCE_DESC* desc, u32 state) -> ID3D12Resource* {

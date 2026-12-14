@@ -2,9 +2,12 @@
 #include <atomic>
 #include <future>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/dlssfg.h"
 #include "larp/gpu/submit_ahead.h"
 
 using namespace larp;
@@ -117,6 +120,101 @@ TEST(submit_ahead_present_backpressure_waits_for_prior_present_only) {
 
   line.push_present([&] { p2_done = ++order; });
   post_release.set_value();
-  line.drain();
+  CHECK(line.drain());
   CHECK(post_done == 2 && p2_done == 3);
+}
+
+TEST(submit_ahead_async_present_preserves_per_frame_dlssfg_inputs) {
+  namespace fg = larp::gpu::dlssfg;
+  fg::detail::reset_for_tests();
+  fg::detail::InputState& s = fg::detail::inputs_state();
+
+  auto make_inputs = [](u32 width, bool reset) {
+    fg::Inputs in;
+    in.render = {width, 720};
+    in.reset = reset;
+    return in;
+  };
+  const auto list_n = reinterpret_cast<larp::gpu::object::This>(uintptr_t{0x100});
+  const auto list_n1 = reinterpret_cast<larp::gpu::object::This>(uintptr_t{0x200});
+
+  // Record pending inputs for frame N, take deferred publisher, and publish on worker.
+  {
+    std::lock_guard lock(s.pending_lock);
+    s.pending.emplace_back(reinterpret_cast<usize>(list_n), make_inputs(1280, true));
+    s.pending_any.store(true, std::memory_order_release);
+  }
+  const larp::gpu::object::This arr_n[1] = {list_n};
+  auto pub_n = fg::take_submitted_deferred(arr_n);
+  CHECK(static_cast<bool>(pub_n));
+
+  sa::detail::Line line(8);
+  std::promise<void> present_n_started, present_n_release;
+  auto present_n_gate = present_n_release.get_future();
+  u32 seen_n_width = 0, seen_n1_width = 0;
+
+  // Frame N batch publishes its inputs on the worker, then Frame N's Present stalls before consuming them.
+  line.push([pub = std::move(pub_n)]() mutable { pub(); });
+  line.push_present([&] {
+    present_n_started.set_value();
+    present_n_gate.wait();
+    std::lock_guard lock(s.submitted_lock);
+    if (s.submitted) {
+      seen_n_width = s.submitted->render[0];
+      s.submitted.reset();
+    }
+  });
+  present_n_started.get_future().wait();
+
+  // While Frame N's Present is stalled on the worker, Frame N+1 submits on the caller thread
+  // and immediately resets/discards its recording list.
+  {
+    std::lock_guard lock(s.pending_lock);
+    s.pending.emplace_back(reinterpret_cast<usize>(list_n1), make_inputs(1920, false));
+    s.pending_any.store(true, std::memory_order_release);
+  }
+  const larp::gpu::object::This arr_n1[1] = {list_n1};
+  auto pub_n1 = fg::take_submitted_deferred(arr_n1);
+  CHECK(static_cast<bool>(pub_n1));
+  fg::discard_recording(list_n1);
+
+  line.push([pub = std::move(pub_n1)]() mutable { pub(); });
+  line.push_present([&] {
+    std::lock_guard lock(s.submitted_lock);
+    if (s.submitted) {
+      seen_n1_width = s.submitted->render[0];
+      s.submitted.reset();
+    }
+  });
+
+  // Release Frame N's Present and drain: Frame N must still see 1280, and Frame N+1 must see 1920.
+  present_n_release.set_value();
+  CHECK(line.drain());
+  CHECK(seen_n_width == 1280);
+  CHECK(seen_n1_width == 1920);
+  fg::detail::reset_for_tests();
+}
+
+TEST(submit_ahead_worker_reports_throwing_signal_without_deadlocking_drain) {
+  sa::detail::Line line(4);
+  std::atomic<int> after_ran{0};
+  const bool pushed = line.try_push([] { throw std::runtime_error("signal failure"); });
+  CHECK(pushed);
+  line.push([&] { after_ran.store(1, std::memory_order_release); });
+
+  const bool ok = line.drain();
+  CHECK(!ok);
+  CHECK(line.failed_count() == 1);
+  CHECK(after_ran.load(std::memory_order_acquire) == 1);
+
+  std::exception_ptr err = line.take_error();
+  CHECK(static_cast<bool>(err));
+  std::string message;
+  try {
+    std::rethrow_exception(err);
+  } catch (const std::runtime_error& e) {
+    message = e.what();
+  }
+  CHECK(message == "signal failure");
+  CHECK(!line.take_error());
 }

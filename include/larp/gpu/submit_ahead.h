@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -55,7 +56,11 @@ class Line {
   void push_present(std::move_only_function<void()> work);
   void wait_present();
   [[nodiscard]] bool try_push(std::move_only_function<void()> work);
-  void drain();
+  // Waits for all work queued before the call. Returns false if any queued
+  // work item threw an exception (retrievable via take_error()).
+  bool drain();
+  [[nodiscard]] u64 failed_count() const noexcept;
+  [[nodiscard]] std::exception_ptr take_error();
 
  private:
   void run();
@@ -66,6 +71,8 @@ class Line {
   std::deque<std::move_only_function<void()>> queue_;
   u64 pushed_ = 0, done_ = 0, present_target_ = 0;
   std::atomic<u64> pushed_atomic_{0}, done_atomic_{0}, present_target_atomic_{0};
+  std::atomic<u64> failed_count_{0};
+  std::exception_ptr error_;
   u32 drain_waiters_ = 0;
   bool stopping_ = false;
   std::thread worker_;

@@ -514,6 +514,10 @@ std::optional<T> take_pending(std::vector<std::pair<usize, T>>& pending, usize l
 void discard_recording(object::This list);
 // The title submits `lists`, in this order, on the thread that presents.
 void submitted(std::span<const object::This> lists);
+// Takes pending inputs for `lists` on the submitting thread and returns a
+// deferred publisher so an async worker publishes them in strict FIFO order
+// after any preceding frame's Present has consumed its own inputs.
+[[nodiscard]] std::move_only_function<void()> take_submitted_deferred(std::span<const object::This> lists);
 // Fills ListHooks::dlssfg_discard_recording, QueueHooks::dlssfg_submitted and HudlessHooks::dlssfg_texture (each table
 // read, only that entry set).
 void install_inputs() noexcept;

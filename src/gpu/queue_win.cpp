@@ -336,21 +336,33 @@ void submit_cut(This self, std::span<const This> lists) {
   }
   // Opt-in async submission: detach on the title thread and run on the
   // submit_ahead FIFO worker for both wait-free and ValueWait-cut direct batches.
+  // Pending DLSS-FG inputs are taken on the caller thread and published on the
+  // worker in strict FIFO order so frame N+1 never overwrites frame N's inputs
+  // before frame N's queued Present consumes them.
   if (submit_ahead::enabled() && first > 0 && host_late() &&
       submit_ahead::detail::eligible(that.kind, holds_nothing, h.list_cut && first == lists.size(),
                                      h.list_detach != nullptr, h.host_execute_late != nullptr) &&
       submit_ahead::ready()) {
     Taken work = h.list_detach(lists);
-    if (h.dlssfg_submitted) h.dlssfg_submitted(lists);
+    std::move_only_function<void()> publish_fg;
+    if (h.dlssfg_take_submitted != nullptr) {
+      publish_fg = h.dlssfg_take_submitted(lists);
+    } else if (h.dlssfg_submitted != nullptr) {
+      submit_ahead::wait_present();
+      h.dlssfg_submitted(lists);
+    }
     if (work.lists()) {
-      submit_ahead::push([self, work = std::move(work), run = h.host_execute_late, kind = that.kind]() mutable {
+      submit_ahead::push([self, work = std::move(work), publish_fg = std::move(publish_fg),
+                          run = h.host_execute_late, kind = that.kind]() mutable {
         if (!hold(self, [&] { return Held{.what = Held::What::Run, .taken = std::move(work)}; })) {
           run(std::move(work), kind, {});
         }
+        if (publish_fg) publish_fg();
         release_held(false, Releaser::Queue);
       });
     } else {
       submit_ahead::drain();
+      if (publish_fg) publish_fg();
       release_held(false, Releaser::Queue);
     }
     return;
@@ -360,15 +372,22 @@ void submit_cut(This self, std::span<const This> lists) {
                                          h.list_detach_parts != nullptr, h.host_execute_late != nullptr) &&
       submit_ahead::ready()) {
     Taken head = first > 0 ? h.list_detach(lists.first(first)) : Taken();
-    if (h.dlssfg_submitted != nullptr) h.dlssfg_submitted(lists);
+    std::move_only_function<void()> publish_fg;
+    if (h.dlssfg_take_submitted != nullptr) {
+      publish_fg = h.dlssfg_take_submitted(lists);
+    } else if (h.dlssfg_submitted != nullptr) {
+      submit_ahead::wait_present();
+      h.dlssfg_submitted(lists);
+    }
     std::vector<Part> parts = h.list_detach_parts(lists.subspan(first));
-    submit_ahead::push([self, head = std::move(head), parts = std::move(parts), run = h.host_execute_late,
-                        kind = that.kind]() mutable {
+    submit_ahead::push([self, head = std::move(head), parts = std::move(parts), publish_fg = std::move(publish_fg),
+                        run = h.host_execute_late, kind = that.kind]() mutable {
       if (head.lists()) {
         if (!hold(self, [&] { return Held{.what = Held::What::Run, .taken = std::move(head)}; })) {
           run(std::move(head), kind, {});
         }
       }
+      if (publish_fg) publish_fg();
       if (!parts.empty()) {
         Queue& q = queue_of(self);
         {

@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -210,6 +211,7 @@ struct QueueHooks {
   HostTexture (*resource_host_copy)(This resource) = nullptr;  // resource::host_copy
   // --- the rest ---
   void (*dlssfg_submitted)(std::span<const This> lists) = nullptr;  // dlssfg::submitted
+  std::move_only_function<void()> (*dlssfg_take_submitted)(std::span<const This> lists) = nullptr;
   // framewaits::call: whether the call is timed; then `framewaits_called` when it returns.
   bool (*framewaits_call)(Call what) = nullptr;
   void (*framewaits_called)(Call what) = nullptr;

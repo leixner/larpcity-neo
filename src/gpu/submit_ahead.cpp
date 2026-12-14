@@ -3,6 +3,8 @@
 #include <windows.h>
 
 #include <atomic>
+#include <exception>
+#include <format>
 #include <string_view>
 #include <system_error>
 
@@ -59,7 +61,7 @@ bool ready() noexcept {
 }
 
 void drain() noexcept {
-  if (detail::Line* const current = g_line.load(std::memory_order_acquire)) current->drain();
+  if (detail::Line* const current = g_line.load(std::memory_order_acquire)) (void)current->drain();
 }
 
 void push(std::move_only_function<void()> work) {
@@ -151,16 +153,26 @@ bool Line::try_push(std::move_only_function<void()> work) {
   return true;
 }
 
-void Line::drain() {
-  if (worker_.joinable() && worker_.get_id() == std::this_thread::get_id()) return;
+bool Line::drain() {
+  if (worker_.joinable() && worker_.get_id() == std::this_thread::get_id())
+    return failed_count_.load(std::memory_order_acquire) == 0;
   const u64 target_fast = pushed_atomic_.load(std::memory_order_acquire);
-  if (done_atomic_.load(std::memory_order_acquire) >= target_fast) [[likely]] return;
+  if (done_atomic_.load(std::memory_order_acquire) >= target_fast) [[likely]]
+    return failed_count_.load(std::memory_order_acquire) == 0;
   std::unique_lock lock(mutex_);
   const u64 target = pushed_;
-  if (done_ >= target) return;
+  if (done_ >= target) return failed_count_.load(std::memory_order_acquire) == 0;
   ++drain_waiters_;
   ran_.wait(lock, [&] { return done_ >= target; });
   --drain_waiters_;
+  return failed_count_.load(std::memory_order_acquire) == 0;
+}
+
+u64 Line::failed_count() const noexcept { return failed_count_.load(std::memory_order_acquire); }
+
+std::exception_ptr Line::take_error() {
+  std::lock_guard lock(mutex_);
+  return std::exchange(error_, std::exception_ptr{});
 }
 
 bool Line::busy() {
@@ -183,14 +195,25 @@ void Line::run() {
       wake_producer = producers_waiting_ != 0;
     }
     if (wake_producer) space_.notify_one();
+    std::exception_ptr caught;
     try {
       work();
+    } catch (const std::exception& e) {
+      caught = std::current_exception();
+      log_text(Level::Error, "larp_gpu::submit_ahead",
+               std::format("async worker item failed (signal or batch may be missing): {}", e.what()));
     } catch (...) {
-      // Never terminate the worker thread; always advance done_ so drainers cannot deadlock.
+      caught = std::current_exception();
+      log_text(Level::Error, "larp_gpu::submit_ahead",
+               "async worker item failed with unknown exception (signal or batch may be missing)");
     }
     bool wake_drainers = false;
     {
       std::lock_guard lock(mutex_);
+      if (caught) {
+        if (!error_) error_ = caught;
+        failed_count_.fetch_add(1, std::memory_order_release);
+      }
       ++done_;
       done_atomic_.store(done_, std::memory_order_release);
       wake_drainers = drain_waiters_ != 0;
