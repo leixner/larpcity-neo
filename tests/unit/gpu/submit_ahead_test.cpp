@@ -6,8 +6,12 @@
 #include <string>
 #include <vector>
 
+#include <windows.h>
+
 #include "check.h"
 #include "larp/gpu/dlssfg.h"
+#include "larp/gpu/fence.h"
+#include "larp/gpu/host_list.h"
 #include "larp/gpu/submit_ahead.h"
 
 using namespace larp;
@@ -217,4 +221,59 @@ TEST(submit_ahead_worker_reports_throwing_signal_without_deadlocking_drain) {
   }
   CHECK(message == "signal failure");
   CHECK(!line.take_error());
+}
+
+TEST(submit_ahead_borrowed_inputs_disqualify_async_execution) {
+  CHECK(sa::detail::eligible(0, true, true, true, true, true));
+  CHECK(!sa::detail::eligible(0, true, true, true, true, false));
+  CHECK(sa::detail::cut_eligible(0, true, true, true, true, true, true));
+  CHECK(!sa::detail::cut_eligible(0, true, true, true, true, true, false));
+
+  larp::gpu::list::HostList list;
+  CHECK(!list.has_borrowed_inputs());
+  list.defer_host([] {});
+  CHECK(!list.has_borrowed_inputs());
+  u32 src = 38001;
+  u32 dst = 0;
+  list.defer_fill(reinterpret_cast<u8*>(&dst), reinterpret_cast<const u8*>(&src), sizeof(src),
+                  larp::gpu::list::StepFrom::FillRoot);
+  CHECK(list.has_borrowed_inputs());
+}
+
+TEST(submit_ahead_fence_fail_unblocks_null_and_event_waiters) {
+  namespace f = larp::gpu::fence;
+  namespace o = larp::gpu::object;
+  o::This raw = nullptr;
+  CHECK(f::create(nullptr, 0, 0, &f::kFenceIids[0], &raw) == o::kOk);
+  CHECK(raw != nullptr);
+
+  // Register an event waiter before failure.
+  HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  CHECK(ev != nullptr);
+  using SetEventFn = o::Hresult (*)(o::This, u64, HANDLE);
+  auto set_event_fn = reinterpret_cast<SetEventFn>(raw->functions[9]);
+  CHECK(set_event_fn(raw, 5, ev) == o::kOk);
+  CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+
+  // Start a blocking null-event waiter on another thread.
+  std::atomic<o::Hresult> wait_hr{o::kOk};
+  std::thread waiter([&] {
+    wait_hr.store(f::detail::wait_null_event_with(raw, 5, [](void*) {}, nullptr), std::memory_order_release);
+  });
+  while (f::detail::blocked(raw) == 0) std::this_thread::yield();
+
+  // Failing the fence must unblock both waiters with E_FAIL.
+  f::fail(raw);
+  waiter.join();
+  CHECK(wait_hr.load(std::memory_order_acquire) == static_cast<o::Hresult>(E_FAIL));
+  CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);
+
+  // Subsequent waits for an unreached value also return E_FAIL immediately.
+  HANDLE ev2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  CHECK(set_event_fn(raw, 5, ev2) == static_cast<o::Hresult>(E_FAIL));
+  CHECK(f::detail::wait_null_event_with(raw, 5, [](void*) {}, nullptr) == static_cast<o::Hresult>(E_FAIL));
+
+  CloseHandle(ev);
+  CloseHandle(ev2);
+  (void)o::release(raw);
 }

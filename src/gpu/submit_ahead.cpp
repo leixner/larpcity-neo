@@ -57,11 +57,17 @@ bool ready() noexcept {
       return nullptr;
     }
   }();
-  return worker != nullptr;
+  return worker != nullptr && worker->failed_count() == 0;
 }
 
-void drain() noexcept {
-  if (detail::Line* const current = g_line.load(std::memory_order_acquire)) (void)current->drain();
+bool failed() noexcept {
+  detail::Line* const current = g_line.load(std::memory_order_acquire);
+  return current != nullptr && current->failed_count() != 0;
+}
+
+bool drain() noexcept {
+  if (detail::Line* const current = g_line.load(std::memory_order_acquire)) return current->drain();
+  return true;
 }
 
 void push(std::move_only_function<void()> work) {

@@ -202,6 +202,7 @@ struct QueueHooks {
   void (*host_queue_pix_drop_owner)(u32 kind, u64 owner) = nullptr;
   // --- list.rs ---
   bool (*list_cut)(This list) = nullptr;                               // list::cut_list
+  bool (*list_has_borrowed_inputs)(std::span<const This> lists) = nullptr;
   Taken (*list_detach)(std::span<const This> lists) = nullptr;         // list::detach
   std::vector<Part> (*list_detach_parts)(std::span<const This> lists) = nullptr;  // list::detach_parts
   void (*list_tables_done)(std::span<const This> lists) = nullptr;     // list::tables_done

@@ -12,6 +12,7 @@
 #include <format>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 
 #include "larp/core/log.h"
 #include "larp/core/platform.h"
@@ -335,13 +336,17 @@ void submit_cut(This self, std::span<const This> lists) {
       }
   }
   // Opt-in async submission: detach on the title thread and run on the
-  // submit_ahead FIFO worker for both wait-free and ValueWait-cut direct batches.
+  // submit_ahead FIFO worker for wait-free and ValueWait-cut direct batches
+  // that have no borrowed CPU-side deferred inputs (e.g. FillRoot, defer_copy,
+  // defer_refresh). Batches with borrowed inputs stay synchronous so title
+  // writes immediately after ExecuteCommandLists cannot race deferred reads.
   // Pending DLSS-FG inputs are taken on the caller thread and published on the
   // worker in strict FIFO order so frame N+1 never overwrites frame N's inputs
   // before frame N's queued Present consumes them.
+  const bool no_borrowed = h.list_has_borrowed_inputs != nullptr && !h.list_has_borrowed_inputs(lists);
   if (submit_ahead::enabled() && first > 0 && host_late() &&
       submit_ahead::detail::eligible(that.kind, holds_nothing, h.list_cut && first == lists.size(),
-                                     h.list_detach != nullptr, h.host_execute_late != nullptr) &&
+                                     h.list_detach != nullptr, h.host_execute_late != nullptr, no_borrowed) &&
       submit_ahead::ready()) {
     Taken work = h.list_detach(lists);
     std::move_only_function<void()> publish_fg;
@@ -369,7 +374,8 @@ void submit_cut(This self, std::span<const This> lists) {
   }
   if (submit_ahead::enabled() && first < lists.size() && host_late() &&
       submit_ahead::detail::cut_eligible(that.kind, holds_nothing, h.list_cut != nullptr, h.list_detach != nullptr,
-                                         h.list_detach_parts != nullptr, h.host_execute_late != nullptr) &&
+                                         h.list_detach_parts != nullptr, h.host_execute_late != nullptr,
+                                         no_borrowed) &&
       submit_ahead::ready()) {
     Taken head = first > 0 ? h.list_detach(lists.first(first)) : Taken();
     std::move_only_function<void()> publish_fg;
@@ -532,12 +538,23 @@ Hresult signal(This self, This target, u64 value) {
     if (submit_ahead::detail::signal_eligible(that.kind, that.held.empty(), true, true) &&
         submit_ahead::try_push_signal([self, retained, value] {
           This live = retained->as_this();
-          if (const auto f = hooks().framewaits_signalled) f(reinterpret_cast<uptr>(live), value);
-          if (hold(self, [&] {
-                return Held{.what = Held::What::Signal, .fence = fence::FenceRef::retain(live), .value = value};
-              }))
-            return;
-          if (!host_late_signal(live, value)) (void)fence::signal(live, value);
+          try {
+            if (const auto f = hooks().framewaits_signalled) f(reinterpret_cast<uptr>(live), value);
+            if (hold(self, [&] {
+                  return Held{.what = Held::What::Signal, .fence = fence::FenceRef::retain(live), .value = value};
+                }))
+              return;
+            if (!host_late_signal(live, value)) {
+              const Hresult hr = fence::signal(live, value);
+              if (hr != object::kOk) {
+                fence::fail(live);
+                throw std::runtime_error("async fence signal failed");
+              }
+            }
+          } catch (...) {
+            fence::fail(live);
+            throw;
+          }
         }))
       return object::kOk;
   }
@@ -717,16 +734,11 @@ Hresult present(This, u32 planes, const Plane* plane_parameters, const u8*) {
   const Timed timed(Call::Present);
   const QueueHooks& h = hooks();
   const bool async_present = submit_ahead::enabled() && host_late() && submit_ahead::ready();
-  if (async_present) {
-    // Drain the current frame's queued command-list submissions (and any prior
-    // present) before returning so the title thread cannot overwrite Frame N's
-    // CPU-side constant/camera memory while run_deferred() is still reading it.
-    // Present itself still runs asynchronously on the submit_ahead worker.
-    submit_ahead::drain();
-  } else {
-    submit_ahead::drain();
-    release_held_at_present(host_late());
-  }
+  // Drain queued submissions and force-release any lists still held behind an
+  // unmet ValueWait BEFORE returning or handing off async Present, so the title
+  // thread cannot mutate borrowed inputs before held lists are submitted.
+  (void)submit_ahead::drain();
+  release_held_at_present(host_late());
   const u64 frame = g_frames.fetch_add(1, std::memory_order_relaxed) + 1;
   // (The line of draws and dispatches at frames that are powers of two is
   // the diagnostics build's.)
@@ -756,7 +768,6 @@ Hresult present(This, u32 planes, const Plane* plane_parameters, const u8*) {
   }
   if (async_present) {
     submit_ahead::push_present([texture = std::move(texture), over = std::move(over), frame, h]() mutable {
-      release_held_at_present(host_late());
       if (texture != nullptr && host_there()) {
         const u64 reflex = h.reflex_present_begin != nullptr ? h.reflex_present_begin() : u64{0};
         if (h.host_present != nullptr) h.host_present(texture, over, frame);

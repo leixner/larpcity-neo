@@ -298,6 +298,9 @@ struct HostList {
   void defer_host_read(const u8* src, usize len, std::move_only_function<void()> work) const;
   // Whether the Deferred holds nothing that works (HostListCalls::deferred_empty's real one).
   [[nodiscard]] bool deferred_empty() const;
+  // Whether the Deferred has any submission-time step that reads borrowed title memory
+  // (Copy, Fill, Refresh, Run, HostRead, Exact) rather than host-only/GPU-write steps.
+  [[nodiscard]] bool has_borrowed_inputs() const;
 
   // ---- card constants, fills and copyback's parts of the Deferred (gpu-host-9b2, host_backs.cpp) ----
   // `len` bytes of host copy `shadow` from title address `address` copied on the card where the list stands into

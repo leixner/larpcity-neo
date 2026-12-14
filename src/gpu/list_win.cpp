@@ -2402,9 +2402,22 @@ std::vector<const HostList*> hosts_of(const queue::Taken& taken) {
   return hosts;
 }
 
+bool has_borrowed_inputs(std::span<const This> lists) {
+  for (const This self : lists) {
+    if (self == nullptr) continue;
+    const List& list = list_of(self);
+    if (list.host.get() != nullptr && list.host.get()->has_borrowed_inputs()) return true;
+    for (const Part& part : list.earlier) {
+      if (part.host.get() != nullptr && part.host.get()->has_borrowed_inputs()) return true;
+    }
+  }
+  return false;
+}
+
 void install() noexcept {
   queue::QueueHooks h = queue::queue_hooks();
   h.list_cut = &cut_list;
+  h.list_has_borrowed_inputs = &has_borrowed_inputs;
   h.list_detach = &detach;
   h.list_detach_parts = &detach_parts;
   h.list_tables_done = &tables_done;

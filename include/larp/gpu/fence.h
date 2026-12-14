@@ -42,6 +42,9 @@ Hresult create(This device, u64 initial, u32 flags, const Iid* iid, This* out);
 [[nodiscard]] u64 value(This fence);
 // Moves the fence to `value` and sets the events that waited for it.
 void set(This fence, u64 value);
+// Marks the fence as failed (e.g. an async worker signal failed) and wakes
+// all blocked callers and event waiters so none can hang indefinitely.
+void fail(This fence);
 // The queue's and the title's Signal: set, then a queue that waited for it
 // runs what it held.
 Hresult signal(This fence, u64 value);

@@ -18,9 +18,10 @@ namespace larp::gpu::submit_ahead {
 [[nodiscard]] bool enabled() noexcept;
 [[nodiscard]] bool async_signal_enabled() noexcept;
 [[nodiscard]] bool ready() noexcept;
+[[nodiscard]] bool failed() noexcept;
 [[nodiscard]] u64 take_count() noexcept;
 [[nodiscard]] u64 take_signal_count() noexcept;
-void drain() noexcept;
+bool drain() noexcept;
 void push(std::move_only_function<void()> work);
 void push_present(std::move_only_function<void()> work);
 void wait_present() noexcept;
@@ -29,13 +30,15 @@ void wait_present() noexcept;
 namespace detail {
 
 [[nodiscard]] constexpr bool eligible(u32 queue_kind, bool queue_empty, bool wait_free, bool can_detach,
-                                      bool can_submit_late) noexcept {
-  return queue_kind == 0 && queue_empty && wait_free && can_detach && can_submit_late;
+                                      bool can_submit_late, bool no_borrowed_inputs = true) noexcept {
+  return queue_kind == 0 && queue_empty && wait_free && can_detach && can_submit_late && no_borrowed_inputs;
 }
 
 [[nodiscard]] constexpr bool cut_eligible(u32 queue_kind, bool queue_empty, bool can_cut, bool can_detach,
-                                          bool can_detach_parts, bool can_submit_late) noexcept {
-  return queue_kind == 0 && queue_empty && can_cut && can_detach && can_detach_parts && can_submit_late;
+                                          bool can_detach_parts, bool can_submit_late,
+                                          bool no_borrowed_inputs = true) noexcept {
+  return queue_kind == 0 && queue_empty && can_cut && can_detach && can_detach_parts && can_submit_late &&
+         no_borrowed_inputs;
 }
 
 [[nodiscard]] constexpr bool signal_eligible(u32 queue_kind, bool queue_empty, bool late,

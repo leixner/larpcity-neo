@@ -284,4 +284,12 @@ bool HostList::deferred_empty() const {
   return deferred.empty();
 }
 
+bool HostList::has_borrowed_inputs() const {
+  std::lock_guard lock(deferred_mu);
+  for (const host::Step& s : deferred.copies) {
+    if (s.kind != host::Step::Kind::Host && s.kind != host::Step::Kind::GpuWrite) return true;
+  }
+  return false;
+}
+
 }  // namespace larp::gpu::list
