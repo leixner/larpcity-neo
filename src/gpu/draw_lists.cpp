@@ -37,6 +37,10 @@ struct ReadReal {
   std::optional<descriptor::stage::Taken> find(const descriptor::Record& r) const {
     return descriptor::stage::find(r, *live);
   }
+  std::optional<descriptor::stage::Taken> find_with_quick(const descriptor::Record& r,
+                                                          const descriptor::stage::Quick* hint) const {
+    return descriptor::stage::find_with_quick(r, *live, hint);
+  }
   std::optional<Steady> readable_taken(const HostList* list, ViewKind kind, const descriptor::stage::Taken& t) const {
     return draw::readable(list, kind, t.view(), &t);
   }

@@ -45,6 +45,9 @@ struct EntriesReal {
   std::optional<descriptor::stage::Quick> quick(const descriptor::Record& r) const { return descriptor::stage::quick(r); }
   std::optional<usize> numbered(u32 word) const { return descriptor::stage::numbered(word); }
   descriptor::stage::Got take(const descriptor::Record& r) const { return descriptor::stage::take(r, state->live); }
+  descriptor::stage::Got take_with_quick(const descriptor::Record& r, const descriptor::stage::Quick* hint) const {
+    return descriptor::stage::take_with_quick(r, state->live, hint);
+  }
   bool is_texture_view(const View& v) const { return descriptor::host::is_texture_view(v); }
   std::optional<Steady> readable(ViewKind kind, const View& v) const { return draw::readable(list, kind, v, nullptr); }
   std::optional<Steady> readable_taken(ViewKind kind, const descriptor::stage::Taken& t) const {

@@ -127,7 +127,14 @@ template <class A, class S>
         if (seen.named.test(*n)) {
           if (const std::optional<Lasts> lasts = seen.ready(list, *n, kind, q->texture)) return lasts;
         }
-        if (const auto taken = a.find(*r); taken && taken->index() == word) {
+        const auto taken = [&] {
+          if constexpr (requires { a.find_with_quick(*r, &*q); }) {
+            return a.find_with_quick(*r, &*q);
+          } else {
+            return a.find(*r);
+          }
+        }();
+        if (taken && taken->index() == word) {
           const std::optional<Steady> steady = a.readable_taken(list, kind, *taken);
           if (steady && seen.named.test(*n)) {
             seen.made_ready(list, *n, *steady);

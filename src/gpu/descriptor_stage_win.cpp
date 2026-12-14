@@ -1279,18 +1279,18 @@ std::optional<Quick> quick(const Record& r) {
     if (e == nullptr) return std::nullopt;
     const u64 key = e->key.load(std::memory_order_acquire);
     if (!answers(key, r.generation)) return std::nullopt;
-    return Quick{static_cast<u32>(key), (static_cast<u32>(key >> 32) & kTexture) != 0, false};
+    return Quick{static_cast<u32>(key), (static_cast<u32>(key >> 32) & kTexture) != 0, false, e, r.generation};
   }
   if (kind == kPlaced || kind == kMip) {
     if (kind == kPlaced)
-      if (const auto c = carried(r)) return Quick{c->index, false, true};
+      if (const auto c = carried(r)) return Quick{c->index, false, true, nullptr, 0};
     const auto carried_e = detail::carried_entry(r);
     if (!carried_e) return std::nullopt;
     Entry* const e = g_placed_table.made(carried_e->first);
     if (e == nullptr) return std::nullopt;
     const u64 key = e->key.load(std::memory_order_acquire);
     if (!answers(key, carried_e->second)) return std::nullopt;
-    return Quick{static_cast<u32>(key), (static_cast<u32>(key >> 32) & kTexture) != 0, false};
+    return Quick{static_cast<u32>(key), (static_cast<u32>(key >> 32) & kTexture) != 0, false, e, carried_e->second};
   }
   return std::nullopt;
 }
@@ -1330,6 +1330,20 @@ Got take(const Record& r, const Live& live) {
   }
 }
 
+Got take_with_quick(const Record& r, const Live& live, const Quick* hint) {
+  if (hint != nullptr && hint->entry != nullptr && !hint->carried) {
+    auto* const e = static_cast<Entry*>(const_cast<void*>(hint->entry));
+    const u32 kind = r.generation >> kKindShift;
+    const std::optional<u64> words =
+        (kind == kPlaced || kind == kMip) ? std::optional<u64>(u64{r.generation} << 32 | u64{r.i}) : std::nullopt;
+    if (const KeptView* const kept = kept_answering(*e, e->key.load(std::memory_order_acquire), hint->entry_gen, words)) {
+      touch(e->used, now_frame());
+      return staged(Taken(kept, Found::Table, false));
+    }
+  }
+  return take(r, live);
+}
+
 std::optional<Taken> find(const Record& r, const Live& live) {
   (void)live;
   const auto as_taken = [](Got got) -> std::optional<Taken> {
@@ -1351,6 +1365,20 @@ std::optional<Taken> find(const Record& r, const Live& live) {
     case kMip: return as_taken(take_entry(r, false));
     default: return std::nullopt;
   }
+}
+
+std::optional<Taken> find_with_quick(const Record& r, const Live& live, const Quick* hint) {
+  if (hint != nullptr && hint->entry != nullptr && !hint->carried) {
+    auto* const e = static_cast<Entry*>(const_cast<void*>(hint->entry));
+    const u32 kind = r.generation >> kKindShift;
+    const std::optional<u64> words =
+        (kind == kPlaced || kind == kMip) ? std::optional<u64>(u64{r.generation} << 32 | u64{r.i}) : std::nullopt;
+    if (const KeptView* const kept = kept_answering(*e, e->key.load(std::memory_order_acquire), hint->entry_gen, words)) {
+      if (kind == kPlaced || kind == kMip) touch(e->used, now_frame());
+      return Taken(kept, Found::Table, false);
+    }
+  }
+  return find(r, live);
 }
 
 std::array<u32, 5> carry(const View& view, u32 i, u32 generation) {

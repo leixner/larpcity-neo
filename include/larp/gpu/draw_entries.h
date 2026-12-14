@@ -135,11 +135,13 @@ template <class A, class S>
   const auto record = a.staged_record(handle);
   // Named by the list already, with nothing left to make readable (or
   // nothing to make readable now: the stage does not read it).
+  decltype(a.quick(*record)) quick_hit;
   if (staged_here && record) {
-    if (const auto q = a.quick(*record)) {
-      if (const std::optional<usize> n = a.numbered(q->index); n && seen.named.test(*n)) {
-        const std::optional<Lasts> ready = seen.ready(list, *n, kind, q->texture);
-        if (ready || !read) return Entry{q->index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
+    quick_hit = a.quick(*record);
+    if (quick_hit) {
+      if (const std::optional<usize> n = a.numbered(quick_hit->index); n && seen.named.test(*n)) {
+        const std::optional<Lasts> ready = seen.ready(list, *n, kind, quick_hit->texture);
+        if (ready || !read) return Entry{quick_hit->index, !ready.has_value(), ready.value_or(Lasts::Counts), Own::None};
       }
     }
   }
@@ -149,7 +151,13 @@ template <class A, class S>
   };
   decltype(a.view(handle)) view;
   if (record && staged_here) {
-    auto got = a.take(*record);
+    auto got = [&] {
+      if constexpr (requires { a.take_with_quick(*record, quick_hit ? &*quick_hit : nullptr); }) {
+        return a.take_with_quick(*record, quick_hit ? &*quick_hit : nullptr);
+      } else {
+        return a.take(*record);
+      }
+    }();
     switch (got.kind) {
       case Kind::Staged: {
         const auto& taken = *got.taken;

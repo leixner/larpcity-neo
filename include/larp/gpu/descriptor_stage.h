@@ -152,6 +152,10 @@ struct Quick {
   u32 index = 0;
   bool texture = false;
   bool carried = false;
+  // Opaque hint from quick() so an immediate take/find avoids recomputing
+  // carried_entry() KeyHasher and 2-level table lookup.
+  const void* entry = nullptr;
+  u32 entry_gen = 0;
 };
 // The slot of the view record `r` names, if a kept view of the table answers
 // for it or it carries the slot of a view of per-frame memory whose set
@@ -214,8 +218,10 @@ struct Got {
 // are the draw's): its staged view, found or made now, for the list `live`,
 // which is live: what it gives stands until that list ends.
 [[nodiscard]] Got take(const Record& r, const Live& live);
+[[nodiscard]] Got take_with_quick(const Record& r, const Live& live, const Quick* hint);
 // The staged view record `r` names, if there is one now; none made.
 [[nodiscard]] std::optional<Taken> find(const Record& r, const Live& live);
+[[nodiscard]] std::optional<Taken> find_with_quick(const Record& r, const Live& live, const Quick* hint);
 
 // At the title's making of `view`, a placed view whose record words are `i`,
 // `generation`: the words its record carries (zero for any other view, or
