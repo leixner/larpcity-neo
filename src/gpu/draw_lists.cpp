@@ -1,6 +1,7 @@
 // draw.rs's lists of a table's host view slots built and stood (gpu-draw-6a)
 // with the layer's modules. See draw_lists.h.
 #include "larp/gpu/draw_lists.h"
+#include "larp/gpu/shadow_copy.h"
 
 #include <d3d12.h>
 
@@ -11,6 +12,9 @@
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/draw_entries.h"
 #include "larp/gpu/draw_ready.h"
+#include "larp/gpu/heapfeed.h"
+#include "larp/gpu/host_list.h"
+#include "larp/shader/emit/emit.h"
 
 namespace larp::gpu::draw {
 
@@ -82,6 +86,27 @@ struct StandReal {
   const descriptor::host::HostHeap* host = nullptr;
   usize heap_key = 0;
   bool staged_here = false;
+  u64 fed_start = 0;
+  u64 fed_end = 0;
+  u32 fed_page_count = 0;
+  bool fed_ready = false;
+  bool retain_constants = false;
+
+  void init_fast_heap() noexcept {
+    retain_constants = shader::emit::table_cbv_limit() != 0;
+    if (host == nullptr || list == nullptr) return;
+    const auto b = host->heap_view_bounds();
+    if (b.last <= b.first) return;
+    const heapfeed::Shadow* fed = heapfeed::copy_holding(b.first, 1);
+    if (fed == nullptr || !*fed) return;
+    auto* const s = static_cast<shadow::Shadow*>(const_cast<void*>(fed->get()));
+    if (s->fed() && s->only_held() && !s->is_uploaded() && list->holds_copy_lately(s)) {
+      fed_start = b.first;
+      fed_end = b.last;
+      fed_page_count = b.page_count;
+      fed_ready = true;
+    }
+  }
 
   static u64 writes(u32 i) { return g_lists.tablefill_writes != nullptr ? g_lists.tablefill_writes(i) : 0; }
   static std::optional<u32> entries(const Described& d, std::vector<u32>& out) {
@@ -93,6 +118,19 @@ struct StandReal {
   }
   std::optional<u32> bytes_word(u64 handle) const { return draw::bytes_word(list, *host, handle); }
   std::optional<u32> bytes_word_of(const std::array<u64, 4>& rec) const {
+    if (fed_ready) {
+      const auto words = descriptor::record_words(rec);
+      if (words[0] != descriptor::kViewTag || descriptor::kind_of(words[2]) == descriptor::kConstant) {
+        return std::nullopt;
+      }
+      const descriptor::Record r{words[1], words[2], {words[3], words[4], words[5], words[6], words[7]}};
+      const auto carried = descriptor::stage::carried_bytes(r);
+      if (!carried) return std::nullopt;
+      const auto [at, len] = *carried;
+      if (at >= fed_start && at <= fed_end && len <= fed_end - at && ((at - fed_start) & 15) == 0) {
+        return larp::shader::emit::shader::kBytesInHeap | static_cast<u32>((at - fed_start) / 16);
+      }
+    }
     return draw::bytes_word_of(list, *host, rec);
   }
   std::optional<Entry> list_entry(std::optional<u32> title, u64 handle, ViewKind kind, bool read,
@@ -105,6 +143,24 @@ struct StandReal {
                                               std::optional<std::pair<Own, u32>> kept) const {
     // Preserve a custom list_entry even when installed over the production hooks.
     if (g_lists.list_entry == &draw::list_entry && rec) {
+      if (fed_ready && title) {
+        const auto words = descriptor::record_words(*rec);
+        if (words[0] == descriptor::kViewTag && descriptor::kind_of(words[2]) == descriptor::kConstant) {
+          if (kept && kept->first == Own::Place) {
+            return Entry{kept->second, false, Lasts::List, Own::Place};
+          }
+          const descriptor::ConstantView c = descriptor::constant_of(words[1], words[2]);
+          if (c.address != 0 && c.size != 0 && c.address >= fed_start && c.address <= fed_end &&
+              c.size <= fed_end - c.address && ((c.address - fed_start) & 15) == 0) {
+            const u32 units = shader::emit::constant_pages::mark(
+                static_cast<u32>((c.address - fed_start) / 16), fed_page_count);
+            if (const auto fn = draw_hooks().host_constants_in_place; fn != nullptr) fn();
+            Entry out{larp::shader::emit::shader::kConstantsInHeap | units, false, Lasts::List, Own::Place};
+            if (retain_constants) out.constants = {nullptr, 0, c.size};
+            return out;
+          }
+        }
+      }
       return draw::list_entry_with_record(*state, list, title, *host, heap_key, staged_here, handle,
                                           &*rec, kind, read, kept);
     }
@@ -180,14 +236,44 @@ std::optional<Place> place(State& state, const HostList* list, usize heap_key, c
 
 std::optional<std::pair<usize, u64>> put(State& state, const HostList* list, usize heap_key,
                                          const descriptor::host::HostHeap& host, std::span<const u32> words) {
+  const bool can_dedup = list != nullptr && !words.empty() && words.size() <= 64;
+  u64 hash = 0;
+  State::WordListDedup::Entry* slot = nullptr;
+  if (can_dedup) {
+    const u64 id = list->id();
+    if (state.word_dedup.list_id != id) {
+      state.word_dedup.clear();
+      state.word_dedup.list_id = id;
+    }
+    u64 h = 14695981039346656037ULL ^ static_cast<u64>(heap_key);
+    for (const u32 w : words) {
+      h ^= w;
+      h *= 1099511628211ULL;
+    }
+    hash = h | u64{1};
+    slot = &state.word_dedup.slots[(hash >> 1) & (State::WordListDedup::kSlots - 1)];
+    if (slot->hash == hash && slot->heap_key == heap_key && slot->words.size() == words.size() &&
+        std::memcmp(slot->words.data(), words.data(), words.size() * sizeof(u32)) == 0) {
+      return std::pair<usize, u64>{slot->chunk, slot->offset};
+    }
+  }
   PlaceReal a{&state, list, heap_key, &host};
-  return put_by(a, state.list_views, heap_key, words);
+  const auto placed = put_by(a, state.list_views, heap_key, words);
+  if (placed && slot != nullptr) {
+    slot->hash = hash;
+    slot->heap_key = heap_key;
+    slot->chunk = placed->first;
+    slot->offset = placed->second;
+    slot->words.assign(words.begin(), words.end());
+  }
+  return placed;
 }
 
 bool stand(State& state, const HostList* list, const descriptor::host::HostHeap& host, const descriptor::Heap& heap,
            usize heap_key, bool staged_here, u64 table, u32 first, const Described& described, const Counts& now,
            const Reads& reads, Built& built) {
   StandReal a{&state, list, &host, heap_key, staged_here};
+  a.init_fast_heap();
   StandAt s;
   s.part = state.part;
   s.list = draw_hooks().host_list_id != nullptr ? draw_hooks().host_list_id(list) : 0;

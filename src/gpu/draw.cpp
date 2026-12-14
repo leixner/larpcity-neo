@@ -566,6 +566,7 @@ void State::clear() {
   singles.first = 0;
   reuse_vec(singles.second);
   list_views.clear_bounded(kKeepBytes);
+  word_dedup.clear();
   tables_gone = false;
   reuse_vec(upload_blocks);
   part = 0;

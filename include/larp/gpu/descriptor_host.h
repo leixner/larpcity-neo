@@ -698,6 +698,17 @@ class HostHeap {
   // The shader-visible and the CPU handle of slot `index`.
   [[nodiscard]] u64 gpu_handle(u32 index) const noexcept { return gpu_ + u64{index} * u64{step_}; }
   [[nodiscard]] usize cpu(u32 index) const noexcept { return cpu_ + usize{index} * usize{step_}; }
+  // Fast-path bounds of the raw view over the fed heap (last == 0 if not yet made).
+  struct HeapViewBounds {
+    u64 first = 0;
+    u64 last = 0;
+    u32 page_count = 0;
+  };
+  [[nodiscard]] HeapViewBounds heap_view_bounds() const noexcept {
+    const u64 last = heap_view_[1].load(std::memory_order_acquire);
+    if (last == 0) return {};
+    return {heap_view_[0].load(std::memory_order_relaxed), last, heap_page_count_};
+  }
   // Makes host slot `index` from the record the title has at `handle` again,
   // changed or not, as `by` makes it.
   void remake(u32 index, u64 handle, By by) const;

@@ -971,6 +971,27 @@ struct State {
   std::unique_ptr<Built> lent;
   std::pair<usize, std::vector<u32>> singles;
   ListViews list_views;
+  struct WordListDedup {
+    static constexpr usize kSlots = 64;
+    struct Entry {
+      u64 hash = 0;
+      usize heap_key = 0;
+      usize chunk = 0;
+      u64 offset = 0;
+      std::vector<u32> words;
+    };
+    u64 list_id = 0;
+    std::array<Entry, kSlots> slots{};
+
+    void clear() noexcept {
+      list_id = 0;
+      for (Entry& e : slots) {
+        e.hash = 0;
+        e.words.clear();
+      }
+    }
+  };
+  WordListDedup word_dedup;
   bool tables_gone = false;
   std::vector<UploadBlock> upload_blocks;
   u64 part = 0;
