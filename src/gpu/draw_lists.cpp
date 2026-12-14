@@ -87,9 +87,15 @@ struct StandReal {
   static std::optional<u32> entries(const Described& d, std::vector<u32>& out) {
     return g_lists.tablefill_entries != nullptr ? g_lists.tablefill_entries(d, out) : std::nullopt;
   }
-  // Reuse the stripe-checked read for the key and the corresponding entry.
+  // Reuse the stripe-checked read for persistent tables; transient tables were
+  // filled on this same thread right before this bind, so no stripe fence is needed.
   static std::array<u64, 4> record(u64 handle) {
     return descriptor::capture_slot(handle);
+  }
+  static std::array<u64, 4> record_transient(u64 handle) noexcept {
+    std::array<u64, 4> out{};
+    if (handle != 0) std::memcpy(out.data(), reinterpret_cast<const void*>(static_cast<usize>(handle)), sizeof(out));
+    return out;
   }
   std::optional<u32> bytes_word(u64 handle) const { return draw::bytes_word(list, *host, handle); }
   std::optional<u32> bytes_word_of(const std::array<u64, 4>& rec) const {

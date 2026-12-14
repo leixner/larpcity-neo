@@ -296,12 +296,19 @@ template <class A>
     usize next_bytes = 0;
     built.found.clear();
     if (from_before) built.found.assign((built.words.size() + 63) / 64, 0);
+    const bool is_transient = s.described.kind == Described::Kind::Transient;
     for (usize i = 0; i < built.entries.size(); ++i) {
       const u32 e = built.entries[i];
       const u32 k = e & kTableIndex;
       const auto slot = static_cast<TableSlot>(k);
       std::optional<std::array<u64, 4>> record;
-      if (title(k)) record = a.record(handle(k));
+      if (title(k)) {
+        if constexpr (requires { a.record_transient(handle(k)); }) {
+          record = is_transient ? a.record_transient(handle(k)) : a.record(handle(k));
+        } else {
+          record = a.record(handle(k));
+        }
+      }
       std::optional<u32> before;
       if (from_before && record && built.records[i] == record) before = built.before[i];
       const bool was_bytes = from_before && next_bytes < built.before_bytes.size() && built.before_bytes[next_bytes] == slot;

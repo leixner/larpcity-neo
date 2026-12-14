@@ -9,6 +9,7 @@
 #include <mutex>
 #include <utility>
 
+#include "larp/core/containers/flat_map.h"
 #include "larp/core/log.h"
 #include "larp/gpu/cardzones.h"
 
@@ -53,6 +54,20 @@ u64 u64_at(u64 at) {
 
 // The thread's last fill no bind has taken: the table's address and its layout (0: none).
 thread_local std::pair<u64, u64> t_note{0, 0};
+
+struct CachedLayout {
+  u64 header = 0;  // bytes +8..+15 (count + run lengths)
+  u32 first_word = 0;
+  u32 count = 0;
+  std::vector<u32> entries;
+};
+
+// Thread-local cache of parsed tablefill layouts keyed by (layout << 1) | is_persistent.
+// Layouts are immutable reflection blobs in title memory; we also check the 8-byte header
+// (+ first word) so any in-place mutation in unit tests invalidates cleanly.
+thread_local FlatMap<u64, CachedLayout> t_layout_cache;
+std::atomic<u64> g_layout_cache_epoch{0};
+thread_local u64 t_layout_cache_epoch = 0;
 
 std::atomic<bool> g_said_odd{false};
 std::atomic<bool> g_said_past{false};
@@ -234,6 +249,20 @@ std::optional<u32> entries(const Described& described, std::vector<u32>& out) {
     }
   }
   if (layout == 0) return std::nullopt;
+  const u64 epoch = g_layout_cache_epoch.load(kRelaxed);
+  if (t_layout_cache_epoch != epoch) {
+    t_layout_cache.clear();
+    t_layout_cache_epoch = epoch;
+  }
+  const u64 key = (layout << 1) | (is_persistent ? u64{1} : u64{0});
+  const u64 header = u64_at(layout + 8);
+  if (const CachedLayout* cached = t_layout_cache.find(key)) {
+    const bool first_ok = cached->entries.empty() || u32_at(layout + 24) == cached->first_word;
+    if (cached->header == header && first_ok) {
+      out.insert(out.end(), cached->entries.begin(), cached->entries.end());
+      return cached->count;
+    }
+  }
   const auto byte = [&](u64 at) -> u32 { return byte_at(layout + at); };
   const u32 count = u16_at(layout + 8);
   // The runs as the title's code that fills such a table reads them.
@@ -244,7 +273,8 @@ std::optional<u32> entries(const Described& described, std::vector<u32>& out) {
     runs = {{{kSrv, byte(11)}, {kUav, byte(13)}, {kCbv, byte(15)}}};
   }
   u64 at = layout + 24;
-  out.reserve(out.size() + runs[0].second + runs[1].second + runs[2].second);
+  const usize start_size = out.size();
+  out.reserve(start_size + runs[0].second + runs[1].second + runs[2].second);
   for (const auto& [cls, n] : runs) {
     for (u32 j = 0; j < n; ++j) {
       const u32 word = u32_at(at);
@@ -261,6 +291,13 @@ std::optional<u32> entries(const Described& described, std::vector<u32>& out) {
       out.push_back(k | cls << kClassShift);
     }
   }
+  if (t_layout_cache.size() >= 2048) t_layout_cache.clear();
+  CachedLayout entry;
+  entry.header = header;
+  entry.first_word = (out.size() > start_size) ? u32_at(layout + 24) : 0;
+  entry.count = count;
+  entry.entries.assign(out.begin() + static_cast<std::ptrdiff_t>(start_size), out.end());
+  t_layout_cache.insert_or_assign(key, std::move(entry));
   return count;
 }
 
@@ -318,7 +355,10 @@ void report(f64 frames) {
 
 namespace detail {
 
-void forget_persistent() { delete g_persistent.exchange(nullptr); }
+void forget_persistent() {
+  delete g_persistent.exchange(nullptr);
+  g_layout_cache_epoch.fetch_add(1, kRelaxed);
+}
 
 std::array<u64, kCounts> totals() {
   std::array<u64, kCounts> out{};

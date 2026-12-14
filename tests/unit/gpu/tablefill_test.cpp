@@ -84,6 +84,24 @@ TEST(tablefill_entries_of_a_layout) {
   CK(tf::detail::totals()[static_cast<usize>(tf::N::OddLayouts)] == odd + 1);
 }
 
+TEST(tablefill_entries_cache_reuses_and_invalidates_on_header_change) {
+  Calls calls;
+  Layout l(4, {0, 2, 0, 1, 0, 0}, {0, 2, 3});
+  std::vector<u32> out;
+  CK(tf::entries({tf::Described::Kind::Transient, l.at()}, out) == std::optional<u32>(4));
+  const std::vector<u32> expected1 = {0, 2, 3 | tf::kUav << tf::kClassShift};
+  CK(out == expected1);
+  // Second call hits the thread-local layout cache and produces identical entries.
+  out.clear();
+  CK(tf::entries({tf::Described::Kind::Transient, l.at()}, out) == std::optional<u32>(4));
+  CK(out == expected1);
+  // Mutating the header in place invalidates the cached entry cleanly.
+  l.bytes[11] = 1;  // 1 SRV, 1 UAV
+  out.clear();
+  CK(tf::entries({tf::Described::Kind::Transient, l.at()}, out) == std::optional<u32>(4));
+  CK(out == (std::vector<u32>{0, 2 | tf::kUav << tf::kClassShift}));
+}
+
 TEST(tablefill_persistent_tables_read_once_made) {
   Calls calls;
   Layout a(2, {1, 1, 0, 0, 0, 0}, {0, 1});
