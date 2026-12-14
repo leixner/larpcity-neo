@@ -61,6 +61,11 @@ bool opt_feed_cursor() {
   return answer(Flag::OptFeedCursor, on);
 }
 
+bool opt_early_heap_send() {
+  static const bool on = read("LARP_OPT_EARLY_HEAP_SEND", "send queued fed-heap copies before preparation", false);
+  return answer(Flag::OptEarlyHeapSend, on);
+}
+
 bool fast_heap_tables() {
   static const bool on = read("LARP_FAST_HEAP_TABLES", "fast heap table cache");
   return answer(Flag::FastHeapTables, on);

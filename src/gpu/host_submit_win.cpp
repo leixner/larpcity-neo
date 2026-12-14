@@ -152,6 +152,7 @@ SubmitCalls real_submit_calls() noexcept {
   r.pix_capturing = [] { return pix::capturing(); };
   r.opt_skip_untouched_lists = [] { return perf_flags::opt_skip_untouched_lists(); };
   r.opt_copy_batch = [] { return perf_flags::opt_copy_batch(); };
+  r.opt_early_heap_send = [] { return perf_flags::opt_early_heap_send(); };
   r.copyback_behind = [](SubmitCalls::Runs runs, u64 number, std::vector<usize>& moved) -> ID3D12CommandList* {
     return copyback::behind(runs, number, moved);
   };

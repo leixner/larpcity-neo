@@ -479,3 +479,109 @@ TEST(gpu_host_submit_compute_groups) {
     }
   }
 }
+
+TEST(gpu_host_submit_early_heap_send_opt_in_and_late_replacement) {
+  const Saved saved;
+  stand_tables();
+  ho::Host host;
+  g_host = &host;
+
+  // 1. Default off: no early heapfeed_send before run_deferred.
+  {
+    auto k = ho::submit_calls();
+    k.opt_early_heap_send = [] { return false; };
+    k.opt_copy_batch = [] { return false; };
+    k.heapfeed_queued = [] { return true; };
+    k.heapfeed_send = [](u64) { g_log += "heapfeed\n"; };
+    k.run_deferred = [](const HostList&, ho::Batch&) {
+      g_log += "run_deferred\n";
+      return false;
+    };
+    ho::set_submit_calls(k);
+    g_log.clear();
+    auto got = ho::submit(host, lists(1), true, false, 0, {});
+    REQUIRE(got.has_value());
+    const usize deferred = g_log.find("run_deferred\n");
+    const usize heap = g_log.find("heapfeed\n");
+    CHECK(deferred != std::string::npos && heap != std::string::npos);
+    CHECK(deferred < heap);
+  }
+
+  // 2. Opt-in on + no second upload: early pass sends only ready heap uploads
+  //    before run_deferred/texture_send (never owned/pieces), drains the queue,
+  //    and the final pass does not upload the same heap batch a second time.
+  {
+    static bool heap_ready = false;
+    static int heap_sends = 0;
+    heap_ready = true;
+    heap_sends = 0;
+    auto k = ho::submit_calls();
+    k.opt_early_heap_send = [] { return true; };
+    k.opt_copy_batch = [] { return false; };
+    k.owned_sends_waiting = [] { return true; };
+    k.heapfeed_queued = [] { return heap_ready; };
+    k.heapfeed_send = [](u64) {
+      heap_ready = false;
+      ++heap_sends;
+      g_log += "heapfeed\n";
+    };
+    k.pieces_send = [](ho::Host&, u64) { g_log += "pieces\n"; };
+    k.small_send = [](ho::Host&, u64) { g_log += "small\n"; };
+    k.signal_copies = [](ho::Host&) { g_log += "signal_copies\n"; };
+    k.run_deferred = [](const HostList&, ho::Batch&) {
+      g_log += "run_deferred\n";
+      return false;
+    };
+    k.texture_send = [](ho::Host&, u64) { g_log += "texture_send\n"; };
+    ho::set_submit_calls(k);
+    g_log.clear();
+    auto got = ho::submit(host, lists(1), true, false, 0, {});
+    REQUIRE(got.has_value());
+    CHECK(heap_sends == 1);
+    const usize heap = g_log.find("heapfeed\n");
+    const usize sig = g_log.find("signal_copies\n");
+    const usize deferred = g_log.find("run_deferred\n");
+    const usize tex = g_log.find("texture_send\n");
+    const usize pieces = g_log.find("pieces\n");
+    const usize small = g_log.find("small\n");
+    CHECK(heap < sig && sig < deferred && deferred < pieces && pieces < tex && tex < small);
+  }
+
+  // 3. Late replacement: an owned buffer write / replacement produced during
+  //    preparation is still flushed by the final small_and_heap_send pass.
+  {
+    static bool heap_ready = false;
+    static bool late_owned_write = false;
+    heap_ready = true;
+    late_owned_write = false;
+    auto k = ho::submit_calls();
+    k.opt_early_heap_send = [] { return true; };
+    k.opt_copy_batch = [] { return true; };
+    k.heapfeed_queued = [] { return heap_ready; };
+    k.heapfeed_send = [](u64) {
+      heap_ready = false;
+      g_log += "early_heap\n";
+    };
+    k.signal_copies = [](ho::Host&) { g_log += "signal_copies\n"; };
+    k.run_deferred = [](const HostList&, ho::Batch&) {
+      late_owned_write = true;
+      g_log += "late_replace\n";
+      return true;
+    };
+    k.small_and_heap_send = [](ho::Host&, u64) {
+      CHECK(late_owned_write);
+      CHECK(!heap_ready);
+      g_log += "final_flush\n";
+    };
+    ho::set_submit_calls(k);
+    g_log.clear();
+    auto got = ho::submit(host, lists(1), true, false, 0, {});
+    REQUIRE(got.has_value());
+    const usize early = g_log.find("early_heap\n");
+    const usize late = g_log.find("late_replace\n");
+    const usize final_flush = g_log.find("final_flush\n");
+    CHECK(early != std::string::npos && late != std::string::npos && final_flush != std::string::npos);
+    CHECK(early < late && late < final_flush);
+  }
+  g_host = nullptr;
+}

@@ -167,6 +167,7 @@ struct SubmitCalls {
   bool (*pix_capturing)() = nullptr;
   bool (*opt_skip_untouched_lists)() = nullptr;
   bool (*opt_copy_batch)() = nullptr;
+  bool (*opt_early_heap_send)() = nullptr;
   // copyback::behind as a command list (borrowed; null: none).
   ID3D12CommandList* (*copyback_behind)(Runs runs, u64 number, std::vector<usize>& moved) = nullptr;
   // bufobj's Object::in_class, lock_event and sent_at_submission.

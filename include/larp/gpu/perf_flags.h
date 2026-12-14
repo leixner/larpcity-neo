@@ -36,6 +36,7 @@ namespace larp::gpu::perf_flags {
 // amortize moving the backlog when the feeder takes a prefix.
 [[nodiscard]] bool opt_early_copy_signal();
 [[nodiscard]] bool opt_feed_cursor();
+[[nodiscard]] bool opt_early_heap_send();
 [[nodiscard]] bool opted_in(std::optional<std::string_view> value) noexcept;
 
 // For tests: a switch's answer whatever the environment says (0 off, 1 on;
@@ -50,6 +51,7 @@ enum class Flag : u8 {
   OptCopyFeeder,
   OptEarlyCopySignal,
   OptFeedCursor,
+  OptEarlyHeapSend,
   Count,
 };
 namespace detail {

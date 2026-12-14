@@ -115,6 +115,7 @@ SubmitCalls filled(const SubmitCalls& calls) {
   fill(r.pix_capturing, real.pix_capturing);
   fill(r.opt_skip_untouched_lists, real.opt_skip_untouched_lists);
   fill(r.opt_copy_batch, real.opt_copy_batch);
+  fill(r.opt_early_heap_send, real.opt_early_heap_send);
   fill(r.copyback_behind, real.copyback_behind);
   fill(r.in_class, real.in_class);
   fill(r.lock_event, real.lock_event);
@@ -330,6 +331,15 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
       settled += since(settling);
       k.ask_once(ranges);
     }
+  }
+  // Opt-in early heap-only copy-queue kickoff (LARP_OPT_EARLY_HEAP_SEND=1):
+  // kick off already-queued fed-heap uploads before run_deferred and
+  // texture_send so they overlap with preparation without draining owned
+  // buffers, readbacks, or geometry pieces early. The final flush after
+  // open_uses remains intact for late writes and buffer replacements.
+  if (k.opt_early_heap_send != nullptr && k.opt_early_heap_send() && k.heapfeed_queued()) {
+    k.heapfeed_send(number);
+    k.signal_copies(host);
   }
   list::PreludeNotes noted;
   // Where groups of `lists` end (send_groups), and per run the group its list is in.
