@@ -718,9 +718,11 @@ Hresult present(This, u32 planes, const Plane* plane_parameters, const u8*) {
   const QueueHooks& h = hooks();
   const bool async_present = submit_ahead::enabled() && host_late() && submit_ahead::ready();
   if (async_present) {
-    // Keep at most one present in flight on the submit_ahead worker without
-    // stalling the title render thread on the current frame's queued batches.
-    submit_ahead::wait_present();
+    // Drain the current frame's queued command-list submissions (and any prior
+    // present) before returning so the title thread cannot overwrite Frame N's
+    // CPU-side constant/camera memory while run_deferred() is still reading it.
+    // Present itself still runs asynchronously on the submit_ahead worker.
+    submit_ahead::drain();
   } else {
     submit_ahead::drain();
     release_held_at_present(host_late());
