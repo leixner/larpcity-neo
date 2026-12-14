@@ -1,4 +1,5 @@
 #include "larp/gpu/fence.h"
+#include "larp/gpu/submit_ahead.h"
 
 #include <windows.h>
 
@@ -69,6 +70,7 @@ Hresult set_event_on_completion(This self, u64 value, HANDLE event) {
     return wait_null_event_with(f, value, [] {
       // With submissions sent to the card and not waited for, the signal may
       // be behind them: they are settled, with `mu` not held, before blocking.
+      submit_ahead::drain();
       const auto late = g_late.load(std::memory_order_acquire);
       const auto settle = g_settle.load(std::memory_order_acquire);
       if (late != nullptr && late() && settle != nullptr) settle();
