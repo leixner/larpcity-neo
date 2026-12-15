@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <iterator>
@@ -30,6 +31,38 @@ using Range = std::pair<usize, usize>;
 constexpr std::string_view kModule = "larp_gpu::heapfeed";
 
 HeapfeedHooks g_hooks;
+
+// -1: the environment's answer, 0: forced off, 1: forced on (tests).
+std::atomic<i8> g_coalesce_forced{-1};
+
+bool coalesce_on() {
+  static const bool env_on = [] {
+    bool on = false;
+    if (const char* raw = std::getenv("LARP_HEAP_COALESCE")) {
+      std::string_view v(raw);
+      const auto blank = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+      while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+      while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+      if (v.size() == 4) {
+        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        on = lower(v[0]) == 't' && lower(v[1]) == 'r' && lower(v[2]) == 'u' && lower(v[3]) == 'e';
+      } else if (v.size() == 3) {
+        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        on = (lower(v[0]) == 'y' && lower(v[1]) == 'e' && lower(v[2]) == 's') ||
+             (lower(v[0]) == 'o' && lower(v[1]) == 'n');
+      } else if (v == "1") {
+        on = true;
+      }
+    }
+    log_text(Level::Info, kModule,
+             std::format("neo: small fed-heap writes coalesced before upload (upstream #936; LARP_HEAP_COALESCE, off "
+                         "unless 1) on={}",
+                         on));
+    return on;
+  }();
+  const i8 forced = g_coalesce_forced.load(std::memory_order_relaxed);
+  return forced < 0 ? env_on : forced != 0;
+}
 
 // Whether the title-side hooks are all in (hooked).
 std::atomic<bool> g_hooked{false};
@@ -73,13 +106,32 @@ struct Feed {
   std::optional<Heap> heap;
   std::vector<Queued> queued;
   usize head = 0;  // Moved-from prefix. Always leave a live back() for push_queued or empty the vector.
+  // Small-write coalescer (upstream #936): snapshotted writes and their scratch.
+  std::vector<SmallWrite> pending_small;
+  u64 pending_min_at = ~u64{0};
+  u64 pending_max_end = 0;
+  std::vector<CoalescedBlock> coalesced_blocks;
+  std::vector<u8> scratch;
+  std::vector<u8> block_buf;
   Staging staging{kStagingName, uploads_made};
   // The ranges the card alone writes, [from, to), sorted and apart
   // (cards_own).
   std::vector<Range> cards_own;
 
+  void reset_pending_bounds() noexcept {
+    pending_min_at = ~u64{0};
+    pending_max_end = 0;
+  }
+  void recompute_pending_bounds() noexcept {
+    reset_pending_bounds();
+    for (const SmallWrite& w : pending_small) {
+      pending_min_at = std::min(pending_min_at, w.at);
+      pending_max_end = std::max(pending_max_end, w.at + u64{w.len});
+    }
+  }
+  [[nodiscard]] std::expected<void, Want> flush_pending(std::optional<Made>& made);
   void push_queued(Kept buffer, u64 offset, std::optional<usize> arena, u64 at, u64 len);
-  std::expected<void, Want> queue(usize start, usize from, usize to, std::optional<Made>& made);
+  [[nodiscard]] std::expected<void, Want> queue(usize start, usize from, usize to, std::optional<Made>& made);
 };
 
 // Never destroyed, as the release's statics: nothing of the host's is let go
@@ -132,6 +184,79 @@ void take(usize src, u8* dst, usize len) {
   if (g_hooks.host_read_title == nullptr || !g_hooks.host_read_title(from, dst, len)) std::memset(dst, 0, len);
 }
 
+struct GapContext {
+  usize heap_start = 0;
+};
+
+void read_title_gap(void* ctx, u64 at, u8* dst, usize len) {
+  const auto* c = static_cast<const GapContext*>(ctx);
+  take(c->heap_start + static_cast<usize>(at), dst, len);
+}
+
+// Flushes pending small writes into queued copies as coalesced staging cuts.
+std::expected<void, Want> Feed::flush_pending(std::optional<Made>& made) {
+  if (pending_small.empty()) return {};
+  if (!heap) {
+    pending_small.clear();
+    reset_pending_bounds();
+    scratch.clear();
+    return {};
+  }
+  const usize heap_start = heap->start;
+  // Keep gap bridging disabled while cards_own is empty (before the first
+  // frame-heap flip registers GPU-written heaps 4 and 5), so CPU-side gap
+  // reads can never overwrite GPU-owned ranges.
+  const u64 max_gap = cards_own.empty() ? 0 : kCoalesceGap;
+  std::vector<SmallWrite> writes = std::move(pending_small);
+  pending_small = {};
+  std::vector<CoalescedBlock> blocks = std::move(coalesced_blocks);
+  coalesced_blocks = {};
+  coalesce_spans_into(writes, heap_start, cards_own, max_gap, kCoalesceMaxSpanBytes, kCoalesceMaxBridgedGapBytes, blocks);
+  GapContext gap_ctx{heap_start};
+  for (const CoalescedBlock& block : blocks) {
+    const u64 block_len = block.end - block.start;
+    auto piece = staging.cut_from(block_len, made);
+    if (!piece) {
+      // Keep remaining un-flushed writes so retrying after making upload
+      // memory emits them in exact order.
+      retain_unflushed_writes(writes, block.first);
+      pending_small = std::move(writes);
+      recompute_pending_bounds();
+      blocks.clear();
+      coalesced_blocks = std::move(blocks);
+      return std::unexpected(piece.error());
+    }
+    const std::span<SmallWrite> group(writes.data() + block.first, block.count);
+    if (!block.has_overlap) {
+      // Non-overlapping writes are sorted by at: stream strictly sequentially
+      // into write-combined upload memory.
+      u64 cursor = block.start;
+      for (const SmallWrite& w : group) {
+        if (w.at > cursor) {
+          const usize gap_len = static_cast<usize>(w.at - cursor);
+          const usize dst_off = static_cast<usize>(cursor - block.start);
+          take(heap_start + static_cast<usize>(cursor), piece->data + dst_off, gap_len);
+        }
+        const usize dst_off = static_cast<usize>(w.at - block.start);
+        const usize len = w.len;
+        std::memcpy(piece->data + dst_off, scratch.data() + w.scratch_off, len);
+        cursor = w.at + u64{w.len};
+      }
+    } else {
+      assemble_block(block.start, block.end, group, std::span<const u8>(scratch), block_buf, read_title_gap, &gap_ctx);
+      std::memcpy(piece->data, block_buf.data(), static_cast<usize>(block_len));
+    }
+    push_queued(std::move(piece->buffer), piece->offset, piece->arena, block.start, block_len);
+  }
+  pending_small = std::move(writes);
+  pending_small.clear();
+  reset_pending_bounds();
+  blocks.clear();
+  coalesced_blocks = std::move(blocks);
+  scratch.clear();
+  return {};
+}
+
 // Appends a queued copy, coalescing with the previous entry when both come
 // from the same staging arena and touch contiguously in both upload offset
 // and card-buffer destination.
@@ -158,11 +283,35 @@ void Feed::push_queued(Kept buffer, u64 offset, std::optional<usize> arena, u64 
 // the range needs upload memory not yet made, and nothing was taken or
 // queued.
 std::expected<void, Want> Feed::queue(usize start, usize from, usize to, std::optional<Made>& made) {
-  const u64 len = to - from;
+  const usize byte_len = to - from;
+  if (coalesce_on() && byte_len <= kCoalesceSmallMax) {
+    if (pending_over_cap(pending_small.size(), scratch.size(), byte_len)) {
+      if (auto flushed = flush_pending(made); !flushed) return std::unexpected(flushed.error());
+    }
+    const usize scratch_off = scratch.size();
+    scratch.resize(scratch_off + byte_len, 0);
+    take(from, scratch.data() + scratch_off, byte_len);
+    const u64 at = static_cast<u64>(from - start);
+    pending_min_at = std::min(pending_min_at, at);
+    pending_max_end = std::max(pending_max_end, at + u64{byte_len});
+    pending_small.push_back(SmallWrite{at, static_cast<u32>(scratch_off), static_cast<u32>(byte_len)});
+    if (pending_small.size() == 1) g_queued.store(true, std::memory_order_release);
+    return {};
+  }
+  // Preserve strict chronological ordering only when the direct large write
+  // overlaps or lies within a bridgeable gap of buffered writes.
+  const u64 rel_from = static_cast<u64>(from - start);
+  const u64 rel_to = static_cast<u64>(to - start);
+  const u64 pad = cards_own.empty() ? 0 : kCoalesceGap;
+  if (!pending_small.empty() &&
+      pending_conflicts(pending_small, pending_min_at, pending_max_end, rel_from, rel_to, pad)) {
+    if (auto flushed = flush_pending(made); !flushed) return std::unexpected(flushed.error());
+  }
+  const u64 len = static_cast<u64>(byte_len);
   auto piece = staging.cut_from(len, made);
   if (!piece) return std::unexpected(piece.error());
-  take(from, piece->data, to - from);
-  push_queued(std::move(piece->buffer), piece->offset, piece->arena, from - start, len);
+  take(from, piece->data, byte_len);
+  push_queued(std::move(piece->buffer), piece->offset, piece->arena, static_cast<u64>(from - start), len);
   return {};
 }
 
@@ -195,35 +344,70 @@ void lie_line(f64 frames) {
 std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number, usize most = ~usize{0}) {
   const bool cursor = most != ~usize{0} && perf_flags::opt_feed_cursor();
   std::optional<std::pair<std::vector<Queued>, Kept>> out;
+  std::optional<Made> made;
+  std::optional<Made> spare;
   {
-    const std::lock_guard guard(g_feed_mu);
+    std::unique_lock<std::mutex> guard(g_feed_mu);
     Feed& feed = g_feed;
-    g_queued.store(false, std::memory_order_release);
-    if (feed.queued.empty()) return std::nullopt;
-    std::vector<Queued> copies;
-    const auto first = feed.queued.begin() + static_cast<std::ptrdiff_t>(feed.head);
-    if (feed.queued.size() - feed.head <= most) {
-      if (feed.head != 0) feed.queued.erase(feed.queued.begin(), first);
-      feed.head = 0;
-      copies = std::move(feed.queued);
-      feed.queued = {};
-    } else {
-      const auto cut = first + static_cast<std::ptrdiff_t>(most);
-      copies.assign(std::make_move_iterator(first), std::make_move_iterator(cut));
-      feed.head += most;
-      // Charge a compaction to at least as many entries already sent. Even
-      // with continuous appends, consumed storage stays below the live tail.
-      if (!cursor || feed.head >= feed.queued.size() - feed.head) {
-        feed.queued.erase(feed.queued.begin(), cut);
+    // Flush buffered small writes first; upload memory is made unlocked if
+    // staging needs more, and the remaining writes stay pending on failure.
+    if (!feed.pending_small.empty()) {
+      for (;;) {
+        const bool time_lock = log_cap() >= Level::Debug;
+        const auto held = time_lock ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto flushed = feed.flush_pending(made);
+        if (time_lock) {
+          const auto dt = std::chrono::steady_clock::now() - held;
+          count(kHeldUs, static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(dt).count()));
+        }
+        if (flushed) break;
+        guard.unlock();
+        made.reset();
+        made = flushed.error().make();
+        if (!made) {
+          guard.lock();
+          if (!feed.pending_small.empty()) compact_pending_writes(feed.pending_small, feed.scratch);
+          break;
+        }
+        guard.lock();
+      }
+    }
+    if (feed.queued.empty() || feed.head >= feed.queued.size()) {
+      if (feed.head != 0) {
+        feed.queued.clear();
         feed.head = 0;
       }
-      // push_queued says so only of an empty queue.
-      g_queued.store(true, std::memory_order_release);
+      // Keep the pending buffer in the mirror so `queued()` retries it.
+      g_queued.store(!feed.pending_small.empty(), std::memory_order_release);
+    } else {
+      std::vector<Queued> copies;
+      const auto first = feed.queued.begin() + static_cast<std::ptrdiff_t>(feed.head);
+      if (feed.queued.size() - feed.head <= most) {
+        if (feed.head != 0) feed.queued.erase(feed.queued.begin(), first);
+        feed.head = 0;
+        copies = std::move(feed.queued);
+        feed.queued = {};
+      } else {
+        const auto cut = first + static_cast<std::ptrdiff_t>(most);
+        copies.assign(std::make_move_iterator(first), std::make_move_iterator(cut));
+        feed.head += most;
+        // Charge a compaction to at least as many entries already sent. Even
+        // with continuous appends, consumed storage stays below the live tail.
+        if (!cursor || feed.head >= feed.queued.size() - feed.head) {
+          feed.queued.erase(feed.queued.begin(), cut);
+          feed.head = 0;
+        }
+      }
+      take_queued_pieces(copies, [&](std::optional<usize> arena) { feed.staging.taken(arena, number); });
+      const bool remain = (feed.queued.size() > feed.head) || !feed.pending_small.empty();
+      g_queued.store(remain, std::memory_order_release);
+      if (feed.heap) out.emplace(std::move(copies), feed.heap->buffer);
     }
-    take_queued_pieces(copies, [&](std::optional<usize> arena) { feed.staging.taken(arena, number); });
-    if (!feed.heap) return std::nullopt;
-    out.emplace(std::move(copies), feed.heap->buffer);
+    spare = std::move(made);
   }
+  // Drop any unused upload memory with the feed's lock let go.
+  spare.reset();
+  if (!out) return std::nullopt;
   if (g_hooks.cardzones_times != nullptr && g_hooks.cardzones_times()) {
     const std::array<u64, 10> counts = detail::lie(out->first);
     for (usize i = 0; i < counts.size(); ++i) g_lie[i].fetch_add(counts[i], std::memory_order_relaxed);
@@ -623,6 +807,170 @@ std::array<u64, kCounts> counts() noexcept {
 std::array<u64, 4> uploads() noexcept {
   return {g_made[0].load(std::memory_order_relaxed), g_made[1].load(std::memory_order_relaxed),
           g_made[2].load(std::memory_order_relaxed), g_made[3].load(std::memory_order_relaxed)};
+}
+
+bool pending_over_cap(usize pending, usize scratch, usize next) noexcept {
+  return pending >= kCoalesceMaxPendingWrites || scratch + next > kCoalesceScratchCap;
+}
+
+void coalesce_spans_into(std::vector<SmallWrite>& writes, usize heap_start, std::span<const std::pair<usize, usize>> cards_own,
+                         u64 max_gap, u64 max_span, u64 max_total_gap, std::vector<CoalescedBlock>& out) {
+  out.clear();
+  if (writes.empty()) return;
+  std::sort(writes.begin(), writes.end(), [](const SmallWrite& a, const SmallWrite& b) {
+    if (a.at != b.at) return a.at < b.at;
+    return a.scratch_off < b.scratch_off;
+  });
+  const auto sat_add = [](u64 a, u64 b) { return a > ~u64{0} - b ? ~u64{0} : a + b; };
+  const auto intersects_sorted = [&](usize from, usize to) {
+    for (const auto& r : cards_own) {
+      if (r.second <= from) continue;
+      if (r.first >= to) break;
+      return true;
+    }
+    return false;
+  };
+  u64 bridged_gap_total = 0;
+  const u64 large_gap_budget = (max_total_gap * 3) / 4;
+  for (usize idx = 0; idx < writes.size(); ++idx) {
+    const SmallWrite& w = writes[idx];
+    const u64 w_end = w.at + u64{w.len};
+    bool merged = false;
+    if (!out.empty()) {
+      CoalescedBlock& last = out.back();
+      if (w.at < last.end) {
+        if (w_end > last.end) last.end = w_end;
+        last.count += 1;
+        last.has_overlap = true;
+        merged = true;
+      } else if (w.at == last.end) {
+        if (w_end - last.start <= max_span) {
+          last.end = w_end;
+          last.count += 1;
+          merged = true;
+        }
+      } else {
+        const u64 gap = w.at - last.end;
+        const u64 gap_cap = gap <= 64 ? max_total_gap : large_gap_budget;
+        if (max_gap > 0 && gap <= max_gap && w_end - last.start <= max_span &&
+            sat_add(bridged_gap_total, gap) <= gap_cap) {
+          const u64 gap_from = sat_add(heap_start, last.end);
+          const u64 gap_to = sat_add(heap_start, w.at);
+          if (!intersects_sorted(static_cast<usize>(gap_from), static_cast<usize>(gap_to))) {
+            bridged_gap_total = sat_add(bridged_gap_total, gap);
+            last.end = w_end;
+            last.count += 1;
+            merged = true;
+          }
+        }
+      }
+    }
+    if (!merged) out.push_back(CoalescedBlock{w.at, w_end, idx, 1, false});
+  }
+  // Split any oversized overlap chain into strictly disjoint <= max_span
+  // windows so block_buf and upload staging stay bounded.
+  const u64 cap = max_span > 0 ? max_span : 1;
+  const bool oversized = std::any_of(out.begin(), out.end(), [cap](const CoalescedBlock& b) { return b.end - b.start > cap; });
+  if (oversized) {
+    std::vector<CoalescedBlock> split;
+    split.reserve(out.size());
+    for (const CoalescedBlock& b : out) {
+      if (b.end - b.start <= cap) {
+        split.push_back(b);
+      } else {
+        u64 cur = b.start;
+        while (cur < b.end) {
+          const u64 next = std::min(cur > ~u64{0} - cap ? ~u64{0} : cur + cap, b.end);
+          split.push_back(CoalescedBlock{cur, next, b.first, b.count, b.has_overlap});
+          cur = next;
+        }
+      }
+    }
+    out = std::move(split);
+  }
+}
+
+void assemble_block(u64 span_start, u64 span_end, std::span<SmallWrite> group, std::span<const u8> scratch,
+                    std::vector<u8>& out, GapRead read_gap, void* read_ctx) {
+  const usize block_len = static_cast<usize>(span_end - span_start);
+  out.resize(block_len, 0);
+  if (group.size() > 1 && !std::is_sorted(group.begin(), group.end(), [](const SmallWrite& a, const SmallWrite& b) {
+        return a.at < b.at;
+      })) {
+    std::sort(group.begin(), group.end(), [](const SmallWrite& a, const SmallWrite& b) { return a.at < b.at; });
+  }
+  u64 cursor = span_start;
+  for (const SmallWrite& w : group) {
+    const u64 a = std::max(w.at, span_start);
+    const u64 b = std::min(w.at + u64{w.len}, span_end);
+    if (a >= b) continue;
+    if (a > cursor) {
+      const usize gap_len = static_cast<usize>(a - cursor);
+      const usize dst_off = static_cast<usize>(cursor - span_start);
+      read_gap(read_ctx, cursor, out.data() + dst_off, gap_len);
+    }
+    if (b > cursor) cursor = b;
+  }
+  if (cursor < span_end) {
+    const usize gap_len = static_cast<usize>(span_end - cursor);
+    const usize dst_off = static_cast<usize>(cursor - span_start);
+    read_gap(read_ctx, cursor, out.data() + dst_off, gap_len);
+  }
+  if (group.size() > 1) {
+    std::sort(group.begin(), group.end(),
+              [](const SmallWrite& a, const SmallWrite& b) { return a.scratch_off < b.scratch_off; });
+  }
+  for (const SmallWrite& w : group) {
+    const u64 a = std::max(w.at, span_start);
+    const u64 b = std::min(w.at + u64{w.len}, span_end);
+    if (a >= b) continue;
+    const usize dst_off = static_cast<usize>(a - span_start);
+    const usize trim = static_cast<usize>(a - w.at);
+    const usize len = static_cast<usize>(b - a);
+    const usize src_off = static_cast<usize>(w.scratch_off) + trim;
+    std::memcpy(out.data() + dst_off, scratch.data() + src_off, len);
+  }
+}
+
+void compact_pending_writes(std::span<SmallWrite> pending, std::vector<u8>& scratch) {
+  if (pending.empty()) {
+    scratch.clear();
+    return;
+  }
+  std::sort(pending.begin(), pending.end(),
+            [](const SmallWrite& a, const SmallWrite& b) { return a.scratch_off < b.scratch_off; });
+  usize new_off = 0;
+  for (SmallWrite& w : pending) {
+    const usize old_off = w.scratch_off;
+    const usize len = w.len;
+    if (old_off != new_off) std::memmove(scratch.data() + new_off, scratch.data() + old_off, len);
+    w.scratch_off = static_cast<u32>(new_off);
+    new_off += len;
+  }
+  scratch.resize(new_off);
+}
+
+bool pending_conflicts(std::span<const SmallWrite> pending, u64 min_at, u64 max_end, u64 rel_from, u64 rel_to,
+                       u64 pad) noexcept {
+  const u64 lo = rel_from > pad ? rel_from - pad : 0;
+  const u64 hi = rel_to > ~u64{0} - pad ? ~u64{0} : rel_to + pad;
+  if (lo >= max_end || hi <= min_at) return false;
+  for (const SmallWrite& w : pending) {
+    if (w.at < hi && w.at + u64{w.len} > lo) return true;
+  }
+  return false;
+}
+
+void retain_unflushed_writes(std::vector<SmallWrite>& writes, usize first_unflushed) {
+  if (first_unflushed >= writes.size()) {
+    writes.clear();
+    return;
+  }
+  writes.erase(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(first_unflushed));
+}
+
+void force_coalesce(std::optional<bool> on) noexcept {
+  g_coalesce_forced.store(on ? (*on ? i8{1} : i8{0}) : i8{-1}, std::memory_order_relaxed);
 }
 
 void reset() {

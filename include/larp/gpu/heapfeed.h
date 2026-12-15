@@ -246,6 +246,52 @@ inline constexpr u64 kLieClose = 4096;
   return std::nullopt;
 }
 
+// Port of upstream #936's small-write coalescer (LARP_HEAP_COALESCE, off unless
+// 1/on/true/yes): writes of at most kCoalesceSmallMax bytes are snapshotted into
+// cached RAM, then sorted and merged before upload staging so nearby writes
+// share one staging cut and one CopyBufferRegion.
+inline constexpr usize kCoalesceSmallMax = 4096;
+inline constexpr u64 kCoalesceGap = 512;
+inline constexpr usize kCoalesceScratchCap = 4 << 20;
+inline constexpr usize kCoalesceMaxPendingWrites = 8192;
+inline constexpr u64 kCoalesceMaxSpanBytes = 256 << 10;
+inline constexpr u64 kCoalesceMaxBridgedGapBytes = 512 << 10;
+
+// A snapshotted small fed-heap write buffered in Feed::scratch.
+struct SmallWrite {
+  u64 at = 0;
+  u32 scratch_off = 0;
+  u32 len = 0;
+  friend constexpr bool operator==(const SmallWrite&, const SmallWrite&) = default;
+};
+
+// A coalesced [start, end) upload span referencing `writes[first..first+count]`.
+struct CoalescedBlock {
+  u64 start = 0;
+  u64 end = 0;
+  usize first = 0;
+  usize count = 0;
+  bool has_overlap = false;
+  friend constexpr bool operator==(const CoalescedBlock&, const CoalescedBlock&) = default;
+};
+
+[[nodiscard]] bool pending_over_cap(usize pending, usize scratch, usize next) noexcept;
+// Groups `writes` in-place into strictly disjoint coalesced blocks appended to `out`.
+void coalesce_spans_into(std::vector<SmallWrite>& writes, usize heap_start,
+                         std::span<const std::pair<usize, usize>> cards_own, u64 max_gap, u64 max_span,
+                         u64 max_total_gap, std::vector<CoalescedBlock>& out);
+// Reads uncovered gap bytes from title memory: ctx is a private pointer supplied by the caller.
+using GapRead = void (*)(void* ctx, u64 at, u8* dst, usize len);
+// Assembles the exact bytes for coalesced block [span_start, span_end) into `out`.
+void assemble_block(u64 span_start, u64 span_end, std::span<SmallWrite> group, std::span<const u8> scratch,
+                    std::vector<u8>& out, GapRead read_gap, void* read_ctx);
+void compact_pending_writes(std::span<SmallWrite> pending, std::vector<u8>& scratch);
+[[nodiscard]] bool pending_conflicts(std::span<const SmallWrite> pending, u64 min_at, u64 max_end, u64 rel_from,
+                                     u64 rel_to, u64 pad) noexcept;
+void retain_unflushed_writes(std::vector<SmallWrite>& writes, usize first_unflushed);
+// Tests only: force the coalescer on or off, or restore the environment's answer.
+void force_coalesce(std::optional<bool> on) noexcept;
+
 inline constexpr usize kOutsideInline = 4;
 // Stack-first storage for the disjoint pieces outside returns. cards_own
 // holds only frame heaps 4 and 5 (typically 2-4 ranges), so announcements

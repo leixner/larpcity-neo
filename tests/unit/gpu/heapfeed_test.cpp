@@ -106,6 +106,19 @@ hf::HeapfeedHooks plain_feed() {
   return hooks;
 }
 
+struct GapReadCtx {
+  std::vector<u8>* mem = nullptr;
+  std::vector<std::pair<u64, u64>>* reads = nullptr;
+};
+
+void gap_test_read(void* ptr, u64 at, u8* dst, usize len) {
+  auto* ctx = static_cast<GapReadCtx*>(ptr);
+  if (ctx->reads != nullptr) ctx->reads->emplace_back(at, at + len);
+  std::memcpy(dst, ctx->mem->data() + at, len);
+}
+
+void gap_test_none(void*, u64, u8*, usize) { std::abort(); }
+
 ID3D12Device* g_device = nullptr;
 
 bool host_device() {
@@ -756,6 +769,291 @@ TEST(gpu_heapfeed_concurrent_append_and_drain_never_hides_a_nonempty_queue) {
   CHECK(drained.load() == kHeap && pieces.load() == kProducers * kItems);
   CHECK(hd::counts()[2] == kProducers * kItems && hd::counts()[3] == kHeap);
 
+  hd::reset();
+  free_blocks();
+  hf::set_heapfeed_hooks(before);
+  st::set_staging_hooks(staging_before);
+}
+
+// The small fed-heap write coalescer ported from upstream #936.
+TEST(gpu_heapfeed_coalesce_groups_overlapping_touching_and_nearby_outside_cards_own) {
+  constexpr usize heap_start = 0x1000'0000;
+  const std::vector<Range> cards_own{{heap_start + 500, heap_start + 600}};
+  std::vector<hd::SmallWrite> writes{
+      hd::SmallWrite{0, 0, 64},
+      hd::SmallWrite{32, 64, 64},
+      hd::SmallWrite{224, 128, 64},
+      hd::SmallWrite{620, 192, 32},
+      hd::SmallWrite{652, 224, 32},
+      hd::SmallWrite{2000, 256, 16},
+  };
+  std::vector<hd::CoalescedBlock> blocks;
+  hd::coalesce_spans_into(writes, heap_start, cards_own, hd::kCoalesceGap, hd::kCoalesceMaxSpanBytes,
+                          hd::kCoalesceMaxBridgedGapBytes, blocks);
+  REQUIRE(blocks.size() == 3);
+  CHECK((blocks[0] == hd::CoalescedBlock{0, 288, 0, 3, true}));
+  CHECK(writes[0].scratch_off == 0 && writes[1].scratch_off == 64 && writes[2].scratch_off == 128);
+  CHECK((blocks[1] == hd::CoalescedBlock{620, 684, 3, 2, false}));
+  CHECK(writes[3].scratch_off == 192 && writes[4].scratch_off == 224);
+  CHECK((blocks[2] == hd::CoalescedBlock{2000, 2016, 5, 1, false}));
+}
+
+TEST(gpu_heapfeed_coalesce_assemble_replays_snapshots_chronologically_and_bridges_gaps) {
+  constexpr usize heap_start = 0x2000'0000;
+  std::vector<u8> title_mem(64, 0xAA);
+  const std::vector<Range> cards_own{{heap_start + 40, heap_start + 48}};
+  std::vector<u8> scratch;
+  std::vector<hd::SmallWrite> writes;
+  const auto push_write = [&](u64 at, const std::vector<u8>& bytes) {
+    const u32 off = static_cast<u32>(scratch.size());
+    scratch.insert(scratch.end(), bytes.begin(), bytes.end());
+    writes.push_back(hd::SmallWrite{at, off, static_cast<u32>(bytes.size())});
+  };
+  push_write(0, std::vector<u8>(8, 0x11));
+  push_write(4, std::vector<u8>(8, 0x22));
+  std::fill(title_mem.begin() + 12, title_mem.begin() + 20, 0x77);
+  push_write(20, std::vector<u8>(8, 0x33));
+  push_write(14, std::vector<u8>(4, 0x44));
+  push_write(28, std::vector<u8>(4, 0x55));
+  push_write(50, std::vector<u8>(4, 0x66));
+  // Snapshotted writes must win over later mutations of title memory.
+  std::fill(title_mem.begin() + 0, title_mem.begin() + 12, 0xEE);
+  std::fill(title_mem.begin() + 14, title_mem.begin() + 18, 0xEE);
+  std::fill(title_mem.begin() + 20, title_mem.begin() + 32, 0xEE);
+
+  std::vector<hd::CoalescedBlock> blocks;
+  hd::coalesce_spans_into(writes, heap_start, cards_own, 64, hd::kCoalesceMaxSpanBytes, hd::kCoalesceMaxBridgedGapBytes,
+                          blocks);
+  REQUIRE(blocks.size() == 2);
+  CHECK(blocks[0].start == 0 && blocks[0].end == 32);
+  CHECK(blocks[1].start == 50 && blocks[1].end == 54);
+
+  GapReadCtx ctx;
+  ctx.mem = &title_mem;
+  std::vector<std::pair<u64, u64>> gap_reads;
+  ctx.reads = &gap_reads;
+  std::vector<u8> out;
+  const std::span<hd::SmallWrite> group(writes.data() + blocks[0].first, blocks[0].count);
+  hd::assemble_block(blocks[0].start, blocks[0].end, group, scratch, out, gap_test_read, &ctx);
+  CHECK((gap_reads == std::vector<std::pair<u64, u64>>{{12, 14}, {18, 20}}));
+  std::vector<u8> expected;
+  expected.insert(expected.end(), 4, 0x11);
+  expected.insert(expected.end(), 8, 0x22);
+  expected.insert(expected.end(), 2, 0x77);
+  expected.insert(expected.end(), 4, 0x44);
+  expected.insert(expected.end(), 2, 0x77);
+  expected.insert(expected.end(), 8, 0x33);
+  expected.insert(expected.end(), 4, 0x55);
+  CHECK(out == expected);
+}
+
+TEST(gpu_heapfeed_coalesce_caps_span_and_total_bridged_gap_budget) {
+  std::vector<hd::SmallWrite> writes;
+  for (u32 i = 0; i < 2000; ++i)
+    writes.push_back(hd::SmallWrite{u64{i} * (hd::kCoalesceGap + 1), i, 1});
+  constexpr u64 max_span = 64 << 10;
+  constexpr u64 max_total_gap = 128 << 10;
+  std::vector<hd::CoalescedBlock> blocks;
+  hd::coalesce_spans_into(writes, 0x3000'0000, {}, hd::kCoalesceGap, max_span, max_total_gap, blocks);
+  u64 total_gap = 0;
+  for (const auto& b : blocks) {
+    CHECK(b.end - b.start <= max_span);
+    const std::span<const hd::SmallWrite> group(writes.data() + b.first, b.count);
+    u64 payload = 0;
+    for (const auto& w : group) payload += w.len;
+    total_gap += (b.end - b.start) > payload ? (b.end - b.start) - payload : 0;
+  }
+  CHECK(total_gap <= max_total_gap);
+  CHECK(blocks.size() > 2);
+}
+
+TEST(gpu_heapfeed_coalesce_pending_caps_and_conflicts) {
+  CHECK(!hd::pending_over_cap(hd::kCoalesceMaxPendingWrites - 1, 0, 1));
+  CHECK(hd::pending_over_cap(hd::kCoalesceMaxPendingWrites, 0, 1));
+  CHECK(!hd::pending_over_cap(0, hd::kCoalesceScratchCap - 1, 1));
+  CHECK(hd::pending_over_cap(0, hd::kCoalesceScratchCap, 1));
+
+  const std::vector<hd::SmallWrite> pending{
+      hd::SmallWrite{1000, 0, 64},
+      hd::SmallWrite{5000, 64, 32},
+  };
+  CHECK(!hd::pending_conflicts(pending, 1000, 5032, 20'000, 30'000, 512));
+  CHECK(!hd::pending_conflicts(pending, 1000, 5032, 0, 400, 512));
+  CHECK(!hd::pending_conflicts(pending, 1000, 5032, 1576, 4488, 512));
+  CHECK(hd::pending_conflicts(pending, 1000, 5032, 1500, 4000, 512));
+  CHECK(hd::pending_conflicts(pending, 1000, 5032, 5016, 12'000, 0));
+}
+
+TEST(gpu_heapfeed_coalesce_retry_and_span_boundary_preserve_last_writer) {
+  constexpr usize heap_start = 0x4000'0000;
+  std::vector<u8> scratch;
+  std::vector<hd::SmallWrite> pending;
+  const auto push = [&](u64 at, u8 byte, u32 len) {
+    const u32 off = static_cast<u32>(scratch.size());
+    scratch.insert(scratch.end(), len, byte);
+    pending.push_back(hd::SmallWrite{at, off, len});
+  };
+  push(0, 0x01, 16);
+  push(2000, 0x02, 16);
+  push(4000, 0x03, 16);
+  push(10'000, 0xAA, 16);
+  push(20'000, 0xBB, 16);
+  std::vector<hd::CoalescedBlock> blocks;
+  hd::coalesce_spans_into(pending, heap_start, {}, 0, hd::kCoalesceMaxSpanBytes, hd::kCoalesceMaxBridgedGapBytes, blocks);
+  REQUIRE(blocks.size() == 5);
+  hd::retain_unflushed_writes(pending, blocks[3].first);
+  CHECK(pending.size() == 2);
+  push(10'000, 0xCC, 16);
+  blocks.clear();
+  hd::coalesce_spans_into(pending, heap_start, {}, 0, hd::kCoalesceMaxSpanBytes, hd::kCoalesceMaxBridgedGapBytes, blocks);
+  REQUIRE(blocks.size() == 2);
+  CHECK((blocks[0].start == 10'000 && blocks[0].end == 10'016 && blocks[0].has_overlap));
+  std::vector<u8> out;
+  hd::assemble_block(blocks[0].start, blocks[0].end, std::span<hd::SmallWrite>(pending.data() + blocks[0].first, blocks[0].count),
+                     scratch, out, gap_test_none, nullptr);
+  CHECK(out == std::vector<u8>(16, 0xCC));
+
+  // Overlapping writes across a max_span boundary stay disjoint and keep the last writer.
+  constexpr u64 max_span = 128;
+  std::vector<u8> scratch2;
+  const auto push2 = [&](u64 at, u8 byte, u32 len) {
+    const u32 off = static_cast<u32>(scratch2.size());
+    scratch2.insert(scratch2.end(), len, byte);
+    return hd::SmallWrite{at, off, len};
+  };
+  const hd::SmallWrite w_old = push2(104, 0x11, 40);
+  const hd::SmallWrite w_head = push2(0, 0x22, 96);
+  const hd::SmallWrite w_new = push2(96, 0x99, 24);
+  std::vector<hd::SmallWrite> writes{w_old, w_head, w_new};
+  blocks.clear();
+  hd::coalesce_spans_into(writes, 0x5000'0000, {}, 0, max_span, hd::kCoalesceMaxBridgedGapBytes, blocks);
+  for (usize i = 1; i < blocks.size(); ++i) CHECK(blocks[i - 1].end <= blocks[i].start);
+  std::vector<u8> gpu(160, 0);
+  for (const auto& b : blocks) {
+    std::vector<u8> block_bytes;
+    hd::assemble_block(b.start, b.end, std::span<hd::SmallWrite>(writes.data() + b.first, b.count), scratch2, block_bytes,
+                       gap_test_none, nullptr);
+    std::memcpy(gpu.data() + b.start, block_bytes.data(), block_bytes.size());
+  }
+  for (usize i = 0; i < 96; ++i) CHECK(gpu[i] == 0x22);
+  for (usize i = 96; i < 120; ++i) CHECK(gpu[i] == 0x99);
+  for (usize i = 120; i < 144; ++i) CHECK(gpu[i] == 0x11);
+}
+
+TEST(gpu_heapfeed_coalesce_zero_gap_and_compact_pending) {
+  std::vector<hd::SmallWrite> writes{
+      hd::SmallWrite{0, 0, 32},
+      hd::SmallWrite{16, 32, 32},
+      hd::SmallWrite{48, 64, 16},
+      hd::SmallWrite{65, 80, 16},
+  };
+  std::vector<hd::CoalescedBlock> blocks;
+  hd::coalesce_spans_into(writes, 0x6000'0000, {}, 0, hd::kCoalesceMaxSpanBytes, hd::kCoalesceMaxBridgedGapBytes, blocks);
+  REQUIRE(blocks.size() == 2);
+  CHECK((blocks[0] == hd::CoalescedBlock{0, 64, 0, 3, true}));
+  CHECK((blocks[1] == hd::CoalescedBlock{65, 81, 3, 1, false}));
+
+  std::vector<u8> scratch;
+  scratch.insert(scratch.end(), 100, 0xFF);
+  const u32 off1 = static_cast<u32>(scratch.size());
+  scratch.insert(scratch.end(), 8, 0x11);
+  scratch.insert(scratch.end(), 50, 0xEE);
+  const u32 off2 = static_cast<u32>(scratch.size());
+  scratch.insert(scratch.end(), 12, 0x22);
+  std::vector<hd::SmallWrite> pending{
+      hd::SmallWrite{10, off2, 12},
+      hd::SmallWrite{500, off1, 8},
+  };
+  hd::compact_pending_writes(pending, scratch);
+  CHECK(scratch.size() == 20);
+  CHECK((pending[0] == hd::SmallWrite{500, 0, 8}));
+  CHECK((pending[1] == hd::SmallWrite{10, 8, 12}));
+  CHECK(scratch[0] == 0x11 && scratch[7] == 0x11 && scratch[8] == 0x22 && scratch[19] == 0x22);
+}
+
+TEST(gpu_heapfeed_coalesce_snapshots_and_delivers_coalesced_ranges) {
+  const auto staging_before = st::staging_hooks();
+  const auto before = hf::heapfeed_hooks();
+  hd::reset();
+  g_finished = 0;
+  g_no_memory = false;
+  g_sent = g_retired = 0;
+  g_sent_bytes = 0;
+  g_times = false;
+  st::set_staging_hooks(plain_staging());
+  hf::set_heapfeed_hooks(plain_feed());
+  hf::hooked();
+  hd::force_coalesce(true);
+
+  constexpr usize kHeap = 0x10000;
+  std::vector<u8> title(kHeap);
+  for (usize i = 0; i < kHeap; ++i) title[i] = static_cast<u8>(i * 7 + (i >> 8));
+  const std::vector<u8> original = title;
+  const usize start = reinterpret_cast<usize>(title.data());
+  REQUIRE(hf::fill(std::make_shared<const int>(1), start, kHeap, nullptr));
+  auto initial = hf::take_for_send(1);
+  REQUIRE(initial.has_value());
+  initial.reset();
+  CHECK(!hf::queued());
+
+  // Enables gap bridging outside the card's own ranges.
+  const Range own[] = {{start + 0x8000, start + 0x9000}};
+  hf::cards_own(own);
+  std::vector<u8> card(kHeap, 0xEE);
+  const auto carry = [&](const std::vector<hf::Queued>& copies) {
+    for (const hf::Queued& q : copies) {
+      REQUIRE(q.at + q.len <= kHeap);
+      const u8* const data = (q.arena ? g_arena_blocks[*q.arena] : g_own_blocks.back()) + q.offset;
+      std::memcpy(card.data() + q.at, data, q.len);
+    }
+  };
+
+  hf::written(start + 0x100, 64, hf::Event::Flip);
+  title[0x100] = 0xAA;
+  title[0x120] = 0xBB;
+  hf::written(start + 0x120, 32, hf::Event::Flip);
+  hf::written(start + 0x160, 32, hf::Event::Flip);
+  hf::written(start + 0x2000, 64, hf::Event::Flip);
+  CHECK(hf::queued());  // pending small writes count as queued
+  auto taken = hf::take_for_send(2);
+  REQUIRE(taken.has_value());
+  REQUIRE(taken->first.size() == 2);
+  CHECK(taken->first[0].at == 0x100 && taken->first[0].len == 0x80);
+  CHECK(taken->first[1].at == 0x2000 && taken->first[1].len == 0x40);
+  carry(taken->first);
+  CHECK(std::memcmp(card.data() + 0x100, original.data() + 0x100, 0x20) == 0);
+  CHECK(std::memcmp(card.data() + 0x120, title.data() + 0x120, 0x20) == 0);
+  CHECK(std::memcmp(card.data() + 0x140, title.data() + 0x140, 0x40) == 0);
+  CHECK(std::memcmp(card.data() + 0x2000, title.data() + 0x2000, 0x40) == 0);
+  CHECK(!hf::queued());
+
+  // A gap crossing a card-owned range is never bridged.
+  const Range own2[] = {{start + 0x3100, start + 0x3120}};
+  hf::cards_own(own2);
+  hf::written(start + 0x3000, 0x40, hf::Event::Flip);
+  hf::written(start + 0x3140, 0x40, hf::Event::Flip);
+  taken = hf::take_for_send(3);
+  REQUIRE(taken.has_value());
+  REQUIRE(taken->first.size() == 2);
+  CHECK(taken->first[0].at == 0x3000 && taken->first[1].at == 0x3140);
+  carry(taken->first);
+  CHECK(std::memcmp(card.data() + 0x3000, original.data() + 0x3000, 0x40) == 0);
+  CHECK(std::memcmp(card.data() + 0x3140, original.data() + 0x3140, 0x40) == 0);
+
+  // A direct large write overlapping pending small writes flushes them first.
+  hf::cards_own({});
+  hf::written(start + 0x4000, 32, hf::Event::Flip);
+  hf::written(start + 0x4010, 5000, hf::Event::Flip);
+  taken = hf::take_for_send(4);
+  REQUIRE(taken.has_value());
+  REQUIRE(taken->first.size() == 2);
+  CHECK(taken->first[0].at == 0x4000 && taken->first[0].len == 32);
+  CHECK(taken->first[1].at == 0x4010 && taken->first[1].len == 5000);
+  carry(taken->first);
+  CHECK(std::memcmp(card.data() + 0x4000, original.data() + 0x4000, 0x4010 + 5000 - 0x4000) == 0);
+
+  hd::force_coalesce(std::nullopt);
+  hf::cards_own({});
   hd::reset();
   free_blocks();
   hf::set_heapfeed_hooks(before);
