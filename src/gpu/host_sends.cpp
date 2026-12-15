@@ -74,7 +74,7 @@ std::optional<Small> readback_up(Host& host, std::span<const shadow::OwnedSend> 
     c().uav_barrier(list.get());
     // In the order they were made: a later one holds later bytes.
     for (const shadow::OwnedSend& send : owned) {
-      c().copy_region(list.get(), c().copy_buffer(send.copy), 0, send.upload.get(), send.offset, send.len);
+      c().copy_region(list.get(), c().copy_buffer(send.copy), send.at, send.upload.get(), send.offset, send.len);
     }
     l().layer_close(list.get());
     return submitzones::host([&] { return close_and_execute(host.queues[queues::kGraphics], list.get()); });
@@ -157,7 +157,7 @@ void small_and_heap_send(Host& host, u64 number) {
     }
     for (const shadow::OwnedSend& send : up) {
       copies.push_back(CopyRef{c().copy_uploaded(send.copy) ? CopyClass::Object : CopyClass::Taken,
-                               c().copy_buffer(send.copy), send.upload.get(), send.offset, 0, send.len});
+                               c().copy_buffer(send.copy), send.upload.get(), send.offset, send.at, send.len});
     }
     if (heap) {
       for (const heapfeed::Queued& q : heap->first) {
@@ -237,7 +237,7 @@ void small_send(Host& host, u64 number) {
     copies.reserve(up.size());
     for (const shadow::OwnedSend& send : up) {
       copies.push_back(CopyUp{c().copy_uploaded(send.copy) ? CopyClass::Object : CopyClass::Taken,
-                              c().copy_buffer(send.copy), send.upload.get(), send.offset, 0, send.len});
+                              c().copy_buffer(send.copy), send.upload.get(), send.offset, send.at, send.len});
     }
     copy_send(host, number, copies);
     // Until this submission has finished (it is counted started), whose queue runs behind the copies: the copies

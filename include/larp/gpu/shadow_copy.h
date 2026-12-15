@@ -259,6 +259,11 @@ struct Shadow {
   std::shared_ptr<void> readback_object;
   // A buffer object the CPU writes and the GPU only reads.
   bufobj::ObjectRef uploaded;
+  // The bytes last queued for `uploaded`'s copy, and whether they are set:
+  // a production upload skips ranges whose bytes did not change. Guarded by
+  // shadow_lookup's sends lock.
+  std::vector<u8> uploaded_last;
+  bool uploaded_last_valid = false;
 
   HostRef buffer;
   u8* data = nullptr;

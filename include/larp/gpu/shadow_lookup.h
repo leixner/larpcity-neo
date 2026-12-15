@@ -127,6 +127,10 @@ struct LookupHooks {
   // bufobj::sent (first: Sent::First), bufobj::no_upload.
   void (*object_sent)(const bufobj::Object& object, bool first, std::span<const u8> bytes) = nullptr;
   void (*object_no_upload)() = nullptr;
+  // Whether a later upload of an uploaded buffer object skips ranges whose
+  // bytes did not change since the last one (set in production, off in the
+  // refdiff's stand-ins so their recorded calls stay the reference's).
+  bool dedupe_uploads = false;
   // descriptor::stage::changed, frame::current.
   void (*stage_changed)(u64 start, u64 end) = nullptr;
   u64 (*frame_current)() = nullptr;
@@ -164,6 +168,9 @@ struct OwnedSend {
   u64 offset = 0;
   u64 len = 0;
   std::optional<usize> arena;
+  // Where in the copy's buffer these bytes go (0 unless a changed range of an
+  // uploaded buffer object goes up on its own).
+  u64 at = 0;
   [[nodiscard]] bool own_buffer() const noexcept { return !arena; }
 };
 // The whole of `copy`'s buffer goes up from title memory (ShadowHooks::owned_upload).

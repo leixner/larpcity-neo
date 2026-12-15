@@ -134,6 +134,38 @@ TEST(gpu_staging_a_spare_waits_for_every_piece_and_its_last_submission) {
   CHECK(usage.expired(14, idle_since + st::kIdleMs));
 }
 
+TEST(gpu_staging_prepare_room_recycles_a_finished_arena) {
+  const st::StagingHooks before = st::staging_hooks();
+  g_finished = 0;
+  st::set_staging_hooks(plain_staging());
+  {
+    st::Staging staging("test upload", [](bool, u64) {});
+    auto made = st::Want{st::kArenaPieceMost, false, "test upload", [](bool, u64) {}}.make();
+    REQUIRE(made.has_value());
+    auto first = staging.cut_with(st::kArenaPieceMost, std::move(*made));
+    REQUIRE(first.has_value());
+    staging.taken(first->arena, 1);
+    for (u64 i = 1; i < st::kArena / st::kArenaPieceMost; ++i) {
+      auto piece = staging.cut(st::kArenaPieceMost);
+      REQUIRE(piece.has_value());
+      staging.taken(piece->arena, 1);
+    }
+    auto full = staging.cut(st::kArenaPieceMost);
+    CHECK(!full.has_value());
+    auto need = staging.prepare_room(st::kArena);
+    REQUIRE(need.has_value());
+    CHECK(!need->own && need->len == 0);
+    g_finished = 1;
+    CHECK(!staging.prepare_room(st::kArenaPieceMost).has_value());
+    auto again = staging.cut(st::kArenaPieceMost);
+    REQUIRE(again.has_value());
+    CHECK(again->offset == 0);
+  }
+  g_finished = 0;
+  st::set_staging_hooks(before);
+  free_blocks();
+}
+
 // (The release's test of this needs a device; here upload memory is plain
 // memory, and the test below runs it on the host's device too.)
 static void trimming_a_spare_preserves_the_indices_of_queued_uploads(bool objects) {

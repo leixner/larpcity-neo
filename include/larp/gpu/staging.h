@@ -133,6 +133,10 @@ class Staging {
   // cut. What of `made` is not used stays in it, for the caller to drop with
   // its lock let go.
   [[nodiscard]] std::expected<Piece, Want> cut_from(u64 len, std::optional<Made>& made);
+  // Makes room in the current arena for pieces of `total` rounded bytes cut
+  // together: none when it already has room, else reuses a finished arena,
+  // else says what arena to make (Want{0, false, name_, made_}).
+  [[nodiscard]] std::optional<Want> prepare_room(u64 total);
   // A piece cut from arena `arena` (a Piece's) is taken by submission
   // `number`: the arena is used again once that one has finished. Nothing
   // for a buffer of its own.

@@ -245,6 +245,150 @@ TEST(gpu_shadow_lookup_upload_placement_needs_a_complete_first_write) {
   }
 }
 
+TEST(gpu_shadow_lookup_uploaded_object_uploads_only_changed_ranges) {
+  namespace bo = larp::gpu::bufobj;
+  fresh();
+  constexpr u64 start = 0x3a00'0000, len = 16384;
+  static std::array<u8, len> source;
+  source.fill(0x11);
+  static u64 sent_calls, sent_bytes;
+  sent_calls = sent_bytes = 0;
+  auto h = sh::lookup_hooks();
+  h.read_title = [](u64 from, std::span<u8> into) {
+    std::memcpy(into.data(), source.data() + (from - start), into.size());
+    return true;
+  };
+  h.dedupe_uploads = true;
+  h.object_sent = [](const bo::Object&, bool, std::span<const u8> bytes) {
+    ++sent_calls;
+    sent_bytes += bytes.size();
+  };
+  sh::set_lookup_hooks(h);
+  const auto object = bo::Object::make(start, len, 1, 0, bo::Heap::WcHeap, false, false);
+  sh::register_object(object);
+  const sh::ShadowRef copy = sh::find(start, 16);
+  CK(copy != nullptr);
+  const auto first = sh::owned_sends(1);
+  CK(first.size() == 1 && first[0].len == len && first[0].at == 0);
+  CK(sent_calls == 1 && sent_bytes == len);
+  // The first write after the first upload sends the whole object and starts
+  // the snapshot; later writes send only changed ranges.
+  sh::owned_upload(copy, sh::Upload::Written);
+  const auto init = sh::owned_sends(2);
+  CK(init.size() == 1 && init[0].len == len && init[0].at == 0);
+  CK(sent_calls == 2 && sent_bytes == 2 * len);
+  source[100] = 0x22;
+  source[12000] = 0x33;
+  sh::owned_upload(copy, sh::Upload::Written);
+  const auto changed = sh::owned_sends(3);
+  CK(changed.size() == 2);
+  CK(changed[0].at == 100 && changed[0].len == 4);
+  CK(changed[1].at == 12000 && changed[1].len == 4);
+  CK(sent_calls == 3 && sent_bytes == 2 * len + 8);
+  sh::owned_upload(copy, sh::Upload::Written);
+  CK(sh::owned_sends(4).empty());
+  CK(sent_calls == 3);
+  source[100] = 0x44;
+  source[3100] = 0x55;
+  sh::owned_upload(copy, sh::Upload::Written);
+  const auto merged = sh::owned_sends(5);
+  CK(merged.size() == 1);
+  CK(merged[0].at == 100 && merged[0].len == 3004);
+  CK(sent_calls == 4 && sent_bytes == 2 * len + 8 + 3004);
+  done();
+}
+
+TEST(gpu_shadow_lookup_uploaded_object_changed_tail_is_clamped) {
+  namespace bo = larp::gpu::bufobj;
+  fresh();
+  constexpr u64 start = 0x3b00'0000, len = 16386;  // len % 4 != 0
+  static std::array<u8, len> source;
+  source.fill(0x11);
+  auto h = sh::lookup_hooks();
+  h.read_title = [](u64 from, std::span<u8> into) {
+    std::memcpy(into.data(), source.data() + (from - start), into.size());
+    return true;
+  };
+  h.dedupe_uploads = true;
+  h.object_sent = [](const bo::Object&, bool, std::span<const u8>) {};
+  sh::set_lookup_hooks(h);
+  const auto object = bo::Object::make(start, len, 1, 0, bo::Heap::WcHeap, false, false);
+  sh::register_object(object);
+  const sh::ShadowRef copy = sh::find(start, 16);
+  CK(copy != nullptr);
+  (void)sh::owned_sends(1);
+  sh::owned_upload(copy, sh::Upload::Written);
+  (void)sh::owned_sends(2);
+  source[len - 1] = 0x77;
+  sh::owned_upload(copy, sh::Upload::Written);
+  const auto tail = sh::owned_sends(3);
+  CK(tail.size() == 1);
+  CK(tail[0].at == 16384 && tail[0].len == 2);
+  done();
+}
+
+TEST(gpu_shadow_lookup_uploaded_object_ranges_queue_atomically) {
+  namespace bo = larp::gpu::bufobj;
+  fresh();
+  static int made;
+  static bool capture, waiting_in_make;
+  made = 0;
+  capture = waiting_in_make = false;
+  st::StagingHooks shk = st::staging_hooks();
+  shk.host_upload_buffer = [](u64 bytes, ID3D12Resource** buffer, u8** data) {
+    if (capture) {
+      ++made;
+      waiting_in_make = waiting_in_make || sh::owned_sends_waiting();
+    }
+    *buffer = nullptr;
+    *data = memory(bytes);
+    return true;
+  };
+  st::set_staging_hooks(shk);
+  constexpr u64 base = 0x3c00'0000, big = u64{4} << 20;
+  constexpr u64 a_len = u64{2} << 20;
+  static std::array<u8, a_len> source;
+  source.fill(0x11);
+  auto h = sh::lookup_hooks();
+  h.read_title = [](u64 from, std::span<u8> into) {
+    if (from >= base && from + into.size() <= base + a_len)
+      std::memcpy(into.data(), source.data() + (from - base), into.size());
+    else
+      std::memset(into.data(), 0, into.size());
+    return true;
+  };
+  h.dedupe_uploads = true;
+  h.object_sent = [](const bo::Object&, bool, std::span<const u8>) {};
+  sh::set_lookup_hooks(h);
+  const auto a = bo::Object::make(base, a_len, 1, 0, bo::Heap::WcHeap, false, false);
+  sh::register_object(a);
+  const sh::ShadowRef a_copy = sh::find(base, 16);
+  CK(a_copy != nullptr);
+  (void)sh::owned_sends(1);
+  sh::owned_upload(a_copy, sh::Upload::Written);  // snapshot initialized, 2 MiB
+  (void)sh::owned_sends(2);
+  // Fill the arena to 16 bytes free: two 4 MiB objects and one 4 MiB - 16.
+  const u64 sizes[3] = {big, big, big - 16};
+  for (u32 i = 0; i < 3; ++i) {
+    const u64 at = base + a_len + u64{i} * big;
+    sh::register_object(bo::Object::make(at, sizes[i], 1, 0, bo::Heap::WcHeap, false, false));
+    CK(sh::find(at, 16) != nullptr);
+    (void)sh::owned_sends(3 + i);
+  }
+  source[10] = 0x22;
+  source[10000] = 0x33;
+  capture = true;
+  sh::owned_upload(a_copy, sh::Upload::Written);
+  capture = false;
+  CK(made == 1);
+  CK(!waiting_in_make);
+  const auto sends = sh::owned_sends(7);
+  CK(sends.size() == 2);
+  CK(sends[0].at == 8 && sends[0].len == 4);
+  CK(sends[1].at == 10000 && sends[1].len == 4);
+  done();
+}
+
 TEST(gpu_shadow_lookup_losing_upload_returns_the_unused_piece) {
   namespace bo = larp::gpu::bufobj;
   fresh();

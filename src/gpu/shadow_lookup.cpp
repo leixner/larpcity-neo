@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <map>
 #include <mutex>
@@ -32,6 +33,9 @@ LookupHooks g_hooks;
 std::atomic<u64> g_null_asks{0};
 std::array<std::atomic<u64>, 2> g_let_go{};
 std::array<std::atomic<u64>, 5> g_owned_uploads{};
+// Uploaded buffer objects whose bytes were compared with the last upload:
+// bytes considered and bytes skipped as unchanged (production dedupe).
+std::atomic<u64> g_dedupe_total{}, g_dedupe_skipped{};
 // Count winning publications only. Cache hits and abandoned candidates do no accounting.
 std::atomic<u64> g_upload_placed{}, g_upload_padded{}, g_upload_fallback{};
 
@@ -45,6 +49,10 @@ std::map<std::pair<u64, u64>, ShadowRef> g_loose;
 struct Sends {
   std::vector<OwnedSend> sends;
   staging::Staging staging{"upload memory of buffer objects and taken buffers", bufobj::upload_memory};
+  // Current title bytes of the uploaded buffer object being compared, and the
+  // compact bytes of the changed ranges that go up.
+  std::vector<u8> compare;
+  std::vector<u8> sent_bytes;
 };
 std::mutex g_sends_lock;
 Sends g_sends;
@@ -267,6 +275,13 @@ void owned_upload_held(std::unique_lock<std::mutex> held, staging::Piece piece, 
   if (s->uploaded) {
     if (!read_title(s->start, into)) std::fill(into.begin(), into.end(), u8{0});
     if (g_hooks.object_sent) g_hooks.object_sent(*s->uploaded, why == Upload::First, into);
+    // Lazy: only an object that is written again after its first upload keeps
+    // its bytes, so write-once objects pay no extra memory.
+    if (g_hooks.dedupe_uploads && why == Upload::Written) {
+      s->uploaded_last.assign(into.begin(), into.end());
+      s->uploaded_last_valid = true;
+      g_dedupe_total.fetch_add(len, kRelaxed);
+    }
   } else {
     if (s->readback_object) {
       std::vector<u8> beside(static_cast<usize>(len));
@@ -282,9 +297,65 @@ void owned_upload_held(std::unique_lock<std::mutex> held, staging::Piece piece, 
       g_owned_uploads[i + 1].fetch_add(len, kRelaxed);
     }
   }
-  g_sends.sends.push_back(OwnedSend{s, std::move(piece.buffer), piece.offset, len, piece.arena});
+  g_sends.sends.push_back(OwnedSend{s, std::move(piece.buffer), piece.offset, len, piece.arena, 0});
   g_owned_waiting.store(true, std::memory_order_release);
   held.unlock();
+}
+
+// The ranges of [0, len) whose bytes differ between `now` and `last`, with
+// unchanged gaps of at most kDedupeGap bytes folded in, expanded to 4-byte
+// bounds.
+struct ChangedRange {
+  u64 at = 0;
+  u64 len = 0;
+};
+// The first byte at or after `at` where `a` and `b` differ, if any.
+std::optional<u64> next_diff(const u8* a, const u8* b, u64 at, u64 len) {
+  u64 i = at;
+  while (i + 64 <= len && std::memcmp(a + i, b + i, 64) == 0) i += 64;
+  while (i + 8 <= len) {
+    u64 x = 0, y = 0;
+    std::memcpy(&x, a + i, 8);
+    std::memcpy(&y, b + i, 8);
+    if (x != y) {
+      for (u64 k = 0; k < 8; ++k)
+        if (a[i + k] != b[i + k]) return i + k;
+    }
+    i += 8;
+  }
+  while (i < len) {
+    if (a[i] != b[i]) return i;
+    ++i;
+  }
+  return std::nullopt;
+}
+
+std::vector<ChangedRange> changed_ranges(const u8* now, const u8* last, u64 len) {
+  constexpr u64 kDedupeGap = 4096;
+  std::vector<ChangedRange> out;
+  if (len == 0 || std::memcmp(now, last, static_cast<usize>(len)) == 0) return out;
+  std::optional<u64> diff = next_diff(now, last, 0, len);
+  while (diff) {
+    const u64 start = *diff;
+    u64 end = start + 1;
+    while (end < len && now[end] != last[end]) ++end;
+    std::optional<u64> next = next_diff(now, last, end, len);
+    while (next && *next - end <= kDedupeGap) {
+      end = *next + 1;
+      while (end < len && now[end] != last[end]) ++end;
+      next = next_diff(now, last, end, len);
+    }
+    const u64 aligned_start = start & ~u64{3};
+    const u64 aligned_end = std::min<u64>(len, (end + 3) & ~u64{3});
+    if (!out.empty() && aligned_start <= out.back().at + out.back().len) {
+      const u64 grown = aligned_end > out.back().at + out.back().len ? aligned_end : out.back().at + out.back().len;
+      out.back().len = grown - out.back().at;
+    } else {
+      out.push_back(ChangedRange{aligned_start, aligned_end - aligned_start});
+    }
+    diff = next;
+  }
+  return out;
 }
 
 ShadowRef loose(u64 address, u64 end, bool unsized_ask);
@@ -675,6 +746,12 @@ void detail::memory_line_now() {
   const auto [started, finished] = g_hooks.submissions ? g_hooks.submissions() : std::pair<u64, u64>{0, 0};
   const u64 waiting = g_hooks.retired_waiting ? g_hooks.retired_waiting() : 0;
   if (!g_hooks.say) return;
+  const u64 dedupe_total = g_dedupe_total.load(kRelaxed);
+  const u64 dedupe_skipped = g_dedupe_skipped.load(kRelaxed);
+  if (dedupe_total != 0) {
+    g_hooks.say(std::format("  uploaded buffer objects: of {} MB copied up {} MB were unchanged since the last upload",
+                            dedupe_total >> 20, dedupe_skipped >> 20));
+  }
   auto& c = counters();
   // Asked in the Rust's order (a call's arguments are evaluated in no set order).
   u64 committed = 0;
@@ -709,18 +786,103 @@ void detail::memory_line_now() {
 
 void owned_upload(const ShadowRef& copy, Upload why) {
   std::optional<staging::Made> made;
+  const bool may_dedupe = g_hooks.dedupe_uploads && copy->uploaded && why != Upload::Readback;
   for (;;) {
-    std::unique_lock held(g_sends_lock);
-    auto piece = g_sends.staging.cut_from(copy->len, made);
-    if (piece) {
-      owned_upload_held(std::move(held), std::move(*piece), copy, why);
-      made.reset();
-      return;
+    std::optional<staging::Want> want;
+    {
+      std::unique_lock held(g_sends_lock);
+      const u64 len = copy->len;
+      if (may_dedupe && len != 0 && copy->uploaded_last_valid &&
+          copy->uploaded_last.size() == static_cast<usize>(len)) {
+        g_sends.compare.resize(static_cast<usize>(len));
+        std::span<u8> now(g_sends.compare.data(), static_cast<usize>(len));
+        if (!read_title(copy->start, now)) std::fill(now.begin(), now.end(), u8{0});
+        const std::vector<ChangedRange> ranges = changed_ranges(now.data(), copy->uploaded_last.data(), len);
+        if (ranges.empty()) {
+          g_dedupe_total.fetch_add(len, kRelaxed);
+          g_dedupe_skipped.fetch_add(len, kRelaxed);
+          return;
+        }
+        const auto on16 = [](u64 n) { return (n + 15) & ~u64{15}; };
+        u64 total = 0;
+        bool batchable = true;
+        for (const ChangedRange& range : ranges) {
+          if (range.len > staging::kArenaPieceMost) {
+            batchable = false;
+            break;
+          }
+          const u64 piece = on16(range.len);
+          if (piece > staging::kArena - total) {
+            batchable = false;
+            break;
+          }
+          total += piece;
+        }
+        if (batchable && (!made || !made->own)) {
+          if (!made) {
+            if (auto need = g_sends.staging.prepare_room(total)) want = *need;
+          }
+          if (!want) {
+            // Cut every piece before queuing any, so a single upload is one
+            // atomic set of sends however much upload memory it needs. With a
+            // fresh arena or this arena's room for the rounded total, every
+            // cut is guaranteed to fit: no Want can arrive mid-upload.
+            std::vector<staging::Piece> pieces;
+            pieces.reserve(ranges.size());
+            for (const ChangedRange& range : ranges) {
+              auto piece = g_sends.staging.cut_from(range.len, made);
+              if (!piece) {
+                want = piece.error();
+                break;
+              }
+              pieces.push_back(std::move(*piece));
+            }
+            if (!want) {
+              const u64 changed = [&] {
+                u64 sum = 0;
+                for (const ChangedRange& range : ranges) sum += range.len;
+                return sum;
+              }();
+              g_sends.sent_bytes.resize(static_cast<usize>(changed));
+              usize compact = 0;
+              for (usize i = 0; i < ranges.size(); ++i) {
+                const ChangedRange& range = ranges[i];
+                staging::Piece& piece = pieces[i];
+                const u8* const from = now.data() + static_cast<usize>(range.at);
+                std::memcpy(piece.data, from, static_cast<usize>(range.len));
+                std::memcpy(g_sends.sent_bytes.data() + compact, from, static_cast<usize>(range.len));
+                compact += static_cast<usize>(range.len);
+                std::memcpy(copy->uploaded_last.data() + static_cast<usize>(range.at), from,
+                            static_cast<usize>(range.len));
+                const u64 offset = piece.offset;
+                const std::optional<usize> arena = piece.arena;
+                g_sends.sends.push_back(OwnedSend{copy, std::move(piece.buffer), offset, range.len, arena, range.at});
+              }
+              if (g_hooks.object_sent)
+                g_hooks.object_sent(*copy->uploaded, false, std::span<const u8>(g_sends.sent_bytes));
+              g_owned_waiting.store(true, std::memory_order_release);
+              g_dedupe_total.fetch_add(len, kRelaxed);
+              g_dedupe_skipped.fetch_add(len > changed ? len - changed : 0, kRelaxed);
+              return;
+            }
+          }
+        }
+        // Not worth splitting (or a range is too large for an arena piece):
+        // fall through to one full upload, which also initializes the
+        // snapshot if it is not valid yet.
+      }
+      if (!want) {
+        auto piece = g_sends.staging.cut_from(len, made);
+        if (piece) {
+          owned_upload_held(std::move(held), std::move(*piece), copy, why);
+          made.reset();
+          return;
+        }
+        want = piece.error();
+      }
     }
-    const staging::Want want = piece.error();
-    held.unlock();
     made.reset();
-    made = want.make();
+    made = want->make();
     if (!made) {
       no_upload(*copy);
       return;
@@ -818,6 +980,7 @@ void install() {
   h.object_no_upload = [] { bufobj::no_upload(); };
   h.stage_changed = [](u64 start, u64 end) { descriptor::stage::changed(start, end); };
   h.frame_current = [] { return frame::current(); };
+  h.dedupe_uploads = true;
   g_hooks = h;
   ShadowHooks table = shadow_hooks();
   table.owned_upload = [](const ShadowRef& copy, Upload why) { owned_upload(copy, why); };
@@ -849,6 +1012,8 @@ void lookup_reset() {
   {
     std::lock_guard guard(g_sends_lock);
     sends.swap(g_sends.sends);
+    g_sends.compare.clear();
+    g_sends.sent_bytes.clear();
     g_sends.staging = staging::Staging{"upload memory of buffer objects and taken buffers", bufobj::upload_memory};
   }
   g_owned_waiting.store(false);
@@ -858,6 +1023,8 @@ void lookup_reset() {
   g_upload_placed.store(0);
   g_upload_padded.store(0);
   g_upload_fallback.store(0);
+  g_dedupe_total.store(0);
+  g_dedupe_skipped.store(0);
   g_hooks = {};
 }
 }  // namespace detail

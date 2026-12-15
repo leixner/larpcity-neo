@@ -57,6 +57,18 @@ std::expected<Piece, Want> Staging::cut_from(u64 len, std::optional<Made>& made)
 
 bool Staging::has_room(u64 piece) const noexcept { return current_ && arenas_[*current_]->used + piece <= kArena; }
 
+std::optional<Want> Staging::prepare_room(u64 total) {
+  if (has_room(total)) return std::nullopt;
+  const u64 finished = g_hooks.host_finished != nullptr ? g_hooks.host_finished() : 0;
+  const auto free = std::ranges::find_if(arenas_, [&](const auto& a) { return a.has_value() && a->usage.reusable(finished); });
+  if (free != arenas_.end()) {
+    (*free)->used = 0;
+    current_ = static_cast<usize>(free - arenas_.begin());
+    return std::nullopt;
+  }
+  return Want{0, false, name_, made_};
+}
+
 // A piece of `piece` bytes (on 16) from the current arena, which has room
 // for it.
 Piece Staging::cut_current(u64 piece) {
