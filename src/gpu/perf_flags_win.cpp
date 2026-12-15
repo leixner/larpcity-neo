@@ -61,6 +61,11 @@ bool opt_feed_cursor() {
   return answer(Flag::OptFeedCursor, on);
 }
 
+bool opt_upload_dedupe() {
+  static const bool on = read("LARP_OPT_UPLOAD_DEDUPE", "upload only changed ranges of buffer objects", false);
+  return answer(Flag::OptUploadDedupe, on);
+}
+
 bool fast_heap_tables() {
   static const bool on = read("LARP_FAST_HEAP_TABLES", "fast heap table cache");
   return answer(Flag::FastHeapTables, on);

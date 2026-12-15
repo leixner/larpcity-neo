@@ -38,6 +38,9 @@ namespace larp::gpu::perf_flags {
 // amortize moving the backlog when the feeder takes a prefix.
 [[nodiscard]] bool opt_early_copy_signal();
 [[nodiscard]] bool opt_feed_cursor();
+// Opt-in (1 or on), LARP_OPT_UPLOAD_DEDUPE: a buffer object written again
+// uploads only the ranges whose bytes changed since its last upload.
+[[nodiscard]] bool opt_upload_dedupe();
 [[nodiscard]] bool opted_in(std::optional<std::string_view> value) noexcept;
 
 // For tests: a switch's answer whatever the environment says (0 off, 1 on;
@@ -52,6 +55,7 @@ enum class Flag : u8 {
   OptCopyFeeder,
   OptEarlyCopySignal,
   OptFeedCursor,
+  OptUploadDedupe,
   Count,
 };
 namespace detail {

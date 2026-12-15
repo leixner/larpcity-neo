@@ -20,6 +20,7 @@
 #include "larp/gpu/heapfeed.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/ownedslab.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/poolheap.h"
 #include "larp/gpu/regions.h"
 
@@ -799,6 +800,8 @@ void owned_upload(const ShadowRef& copy, Upload why) {
         if (!read_title(copy->start, now)) std::fill(now.begin(), now.end(), u8{0});
         const std::vector<ChangedRange> ranges = changed_ranges(now.data(), copy->uploaded_last.data(), len);
         if (ranges.empty()) {
+          // Still a close: counted with no bytes sent.
+          if (g_hooks.object_sent) g_hooks.object_sent(*copy->uploaded, false, std::span<const u8>());
           g_dedupe_total.fetch_add(len, kRelaxed);
           g_dedupe_skipped.fetch_add(len, kRelaxed);
           return;
@@ -832,6 +835,11 @@ void owned_upload(const ShadowRef& copy, Upload why) {
             for (const ChangedRange& range : ranges) {
               auto piece = g_sends.staging.cut_from(range.len, made);
               if (!piece) {
+                // Not expected (room for the total was made above). Should it
+                // happen, hand back the pieces already cut: a cut piece counts
+                // as waiting in its arena, and one never taken would keep the
+                // arena from being used again. Submission 0 has always finished.
+                for (const staging::Piece& cut : pieces) g_sends.staging.taken(cut.arena, 0);
                 want = piece.error();
                 break;
               }
@@ -980,7 +988,8 @@ void install() {
   h.object_no_upload = [] { bufobj::no_upload(); };
   h.stage_changed = [](u64 start, u64 end) { descriptor::stage::changed(start, end); };
   h.frame_current = [] { return frame::current(); };
-  h.dedupe_uploads = true;
+  // Opt-in (LARP_OPT_UPLOAD_DEDUPE=1): off, every close uploads the whole object as before.
+  h.dedupe_uploads = perf_flags::opt_upload_dedupe();
   g_hooks = h;
   ShadowHooks table = shadow_hooks();
   table.owned_upload = [](const ShadowRef& copy, Upload why) { owned_upload(copy, why); };

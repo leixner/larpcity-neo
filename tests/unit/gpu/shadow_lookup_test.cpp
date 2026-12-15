@@ -264,6 +264,22 @@ TEST(gpu_shadow_lookup_uploaded_object_uploads_only_changed_ranges) {
     sent_bytes += bytes.size();
   };
   sh::set_lookup_hooks(h);
+  // The arena's memory, to read what each send staged: every piece here is cut from the one arena.
+  static u8* arena_data;
+  arena_data = nullptr;
+  st::StagingHooks shk = st::staging_hooks();
+  shk.host_upload_buffer = [](u64 bytes, ID3D12Resource** buffer, u8** data) {
+    *buffer = nullptr;
+    *data = memory(bytes);
+    if (bytes == st::kArena) arena_data = *data;
+    return true;
+  };
+  st::set_staging_hooks(shk);
+  // A send staged the title's bytes of its range, which go to that range of the copy.
+  const auto staged_right = [](const sh::OwnedSend& send) {
+    return arena_data != nullptr && send.arena &&
+           std::memcmp(arena_data + send.offset, source.data() + send.at, static_cast<usize>(send.len)) == 0;
+  };
   const auto object = bo::Object::make(start, len, 1, 0, bo::Heap::WcHeap, false, false);
   sh::register_object(object);
   const sh::ShadowRef copy = sh::find(start, 16);
@@ -284,17 +300,20 @@ TEST(gpu_shadow_lookup_uploaded_object_uploads_only_changed_ranges) {
   CK(changed.size() == 2);
   CK(changed[0].at == 100 && changed[0].len == 4);
   CK(changed[1].at == 12000 && changed[1].len == 4);
+  CK(staged_right(changed[0]) && staged_right(changed[1]));
   CK(sent_calls == 3 && sent_bytes == 2 * len + 8);
+  // Nothing changed: nothing queued, but the close is still counted (no bytes).
   sh::owned_upload(copy, sh::Upload::Written);
   CK(sh::owned_sends(4).empty());
-  CK(sent_calls == 3);
+  CK(sent_calls == 4 && sent_bytes == 2 * len + 8);
   source[100] = 0x44;
   source[3100] = 0x55;
   sh::owned_upload(copy, sh::Upload::Written);
   const auto merged = sh::owned_sends(5);
   CK(merged.size() == 1);
   CK(merged[0].at == 100 && merged[0].len == 3004);
-  CK(sent_calls == 4 && sent_bytes == 2 * len + 8 + 3004);
+  CK(staged_right(merged[0]));
+  CK(sent_calls == 5 && sent_bytes == 2 * len + 8 + 3004);
   done();
 }
 

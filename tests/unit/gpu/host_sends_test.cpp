@@ -355,6 +355,47 @@ TEST(gpu_host_sends_early_signal_precedes_cleanup_but_follows_the_last_copy) {
   g_opt = false;
 }
 
+// A changed range of a buffer object (OwnedSend::at) lands at that offset of its copy, from both the send ahead
+// of a submission's lists and small_send. Buffers held by no reference, as above.
+TEST(gpu_host_sends_owned_ranges_land_at_their_offset_in_the_copy) {
+  g_opt = false;
+  g_no_list = false;
+  g_heap_queued = false;
+  for (const bool ahead : {false, true}) {
+    g_completed = 0;
+    with_stand_ins([&](ho::Host& host) {
+      feed_stand_ins();
+      auto c = ho::send_calls();
+      c.pieces_take = [] { return std::vector<gpu::pieces::CopyUp>{}; };
+      c.owned_sends_waiting = [] { return true; };
+      c.owned_sends = [](u64) {
+        std::vector<gpu::shadow::OwnedSend> v;
+        v.push_back(gpu::shadow::OwnedSend{nullptr, {}, 64, 4, usize{0}, 100});
+        v.push_back(gpu::shadow::OwnedSend{nullptr, {}, 128, 8, usize{0}, 12000});
+        return v;
+      };
+      c.copy_readback = [](const ho::SendRef&) { return false; };
+      c.copy_uploaded = [](const ho::SendRef&) { return true; };
+      c.copy_buffer = [](const ho::SendRef&) { return res(0); };
+      c.retire_copy = [](ho::SendRef) {};
+      c.retire_kept = [](ho::SendKept) {};
+      c.release_sent = [](usize, std::vector<gpu::pieces::CopyUp>, std::vector<ho::SendKept>,
+                          std::vector<ho::SendRef>) {};
+      c.copy_region = [](ID3D12GraphicsCommandList* l, ID3D12Resource* to, u64 at, ID3D12Resource*, u64 offset,
+                         u64 len) { say(std::format("copy {} {}@{} <- @{} {}", name(l), name(to), at, offset, len)); };
+      ho::set_send_calls(c);
+      if (ahead) {
+        ho::small_and_heap_send(host, 8);
+      } else {
+        ho::small_send(host, 8);
+      }
+      REQUIRE(g_said.size() >= 2);
+      CK(g_said[0] == "copy L1 R0@100 <- @64 4");
+      CK(g_said[1] == "copy L1 R0@12000 <- @128 8");
+    });
+  }
+}
+
 TEST(gpu_host_sends_real_and_hooks) {
   const ho::SendCalls r = ho::real_send_calls();
   CK(r.pieces_take != nullptr && r.owned_sends != nullptr && r.heap_take != nullptr && r.execute != nullptr &&
